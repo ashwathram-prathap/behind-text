@@ -170,6 +170,37 @@ class BehindText(unittest.TestCase):
         self.assertAlmostEqual(b, 700 + min(60, (b - t) / 4), delta=1)
         self.assertEqual(ink(b"".join(got[y * W + 405:y * W + 675] for y in range(702, H)), 270, H - 702), None)
 
+    def test_tails(self):
+        # Head top at y = 700, across the whole width, so anything tucked is hidden. Words with tails must stay whole
+        # and end at the hair; the rest still tuck. Which letters have tails is known from the alphabet.
+        png(self.d / "wide-head.png", W, H, lambda y: b"\xff" * W if y >= 700 else b"\0" * W)
+        for w in "joy", "quay", "gyp", "typography", "pj", "faster", "hhhh", "ship", "or":
+            tail = bool(set(w) & set("gjpqy"))
+            with self.subTest(word=w):
+                got = self.run_tool("black.mp4", w, mask="wide-head.png", dump=True)[1][0::4]
+                l, t, r, b = ink(got, W, H)
+                self.assertTrue(LEFT <= l and r <= RIGHT and TOP <= t)
+                self.assertAlmostEqual(b, 700, delta=1)
+                whole = self.run_tool("black.mp4", w, mask="m0.png", bottom=700, dump=True)[1][0::4]
+                L, T, R, B = ink(whole, W, H)
+                if tail:                       # nothing hidden: same picture as with no person at all
+                    self.assertAlmostEqual(b - t, B - T, delta=1)
+                    self.assertGreater(sum(abs(x - y) <= 8 for x, y in zip(got[::7], whole[::7])), 0.999 * len(got[::7]))
+                else:                          # same word, moved down by the tuck, so that much less of it shows
+                    self.assertGreater(t, T + 20)
+
+    def test_nobody_is_said_plainly(self):
+        # Real Vision. A frame with a drawn head and shoulders, then black: no finder can see anyone in black.
+        figure = lambda y: bytes(v for x in range(W) for v in (
+            (225, 180, 150) if (x - 540) ** 2 / 200 ** 2 + (y - 850) ** 2 / 260 ** 2 < 1 else
+            (30, 40, 90) if y > 1080 and abs(x - 540) < 200 + (y - 1080) else (150, 170, 175)))
+        png(self.d / "fig.png", W, H, figure, 3)
+        ff("-loop", 1, "-framerate", 30, "-t", 0.4, "-i", self.d / "fig.png", "-f", "lavfi", "-t", 0.2, "-i", f"color=black:s={W}x{H}:r=30",
+           "-filter_complex", "[0]format=yuv420p,setsar=1[a];[1]format=yuv420p,setsar=1[b];[a][b]concat=n=2", "-c:v", "libx264", "-preset", "ultrafast", self.d / "leaves.mp4")
+        r = subprocess.run([TOOL, self.d / "leaves.mp4", "word", self.d / "leaves-out.mp4", "--word-bottom", "600"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"DO NOT USE AS IS: nobody found in 6 of 18 frames.*: 12-17\.")
+
     def test_other_sizes(self):
         ref = ink(self.run_tool("black.mp4", "ship", mask="m0.png", bottom=900, dump=True)[1][0::4], W, H)
         shape = (ref[2] - ref[0]) / (ref[3] - ref[1])

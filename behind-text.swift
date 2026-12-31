@@ -16,6 +16,8 @@ let frontHeight: CGFloat = 150
 // Limits on size and position.
 let wordMaxHeight: CGFloat = 360      // stops two-letter words filling the frame
 let tuckShare: CGFloat = 0.25         // small words tuck less, so the head does not swallow them
+let tailDepth: CGFloat = 50           // g j p q y reach further below the line than this (at 1000 points): such words do not tuck
+let unsure = 0.15                      // share of half-see-through mask above which a frame counts as failed (a real person: 0.01 to 0.10)
 let minFontSize: CGFloat = 110        // smaller than this is refused as unreadable on a phone
 let faceGap: CGFloat = 40, minFrontHeight: CGFloat = 90
 let fadeSeconds = 0.2
@@ -55,7 +57,7 @@ func parse(_ args: [String]) throws -> Options {
         case "--front": o.front = v
         case "--word-bottom": o.wordBottom = try number(v, a)
         case "--front-top": o.frontTop = try number(v, a)
-        // For Tools/test_behind_text.py: a grey PNG used instead of Vision, and unencoded pixels of one frame.
+        // For test_behind_text.py: a grey PNG used instead of Vision, and unencoded pixels of one frame.
         case "--test-mask": o.testMask = v
         case "--test-dump": o.testDump = v
         case "--test-frame": o.testFrame = Int(v) ?? 0
@@ -131,8 +133,15 @@ func layer(_ path: CGPath, _ box: CGRect, ink: CGRect, size: CGSize, rgb: [CGFlo
 func grey(_ b: CVPixelBuffer) -> (w: Int, h: Int, px: [UInt8]) {
     CVPixelBufferLockBaseAddress(b, .readOnly); defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
     let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b), stride = CVPixelBufferGetBytesPerRow(b)
-    let p = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt8.self)
     var px = [UInt8](); px.reserveCapacity(w * h)
+    if CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_OneComponent32Float {      // the backup's masks
+        for y in 0..<h {
+            let row = (CVPixelBufferGetBaseAddress(b)! + y * stride).assumingMemoryBound(to: Float.self)
+            for x in 0..<w { px.append(UInt8(max(0, min(1, row[x])) * 255)) }
+        }
+        return (w, h, px)
+    }
+    let p = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt8.self)
     for y in 0..<h { px.append(contentsOf: UnsafeBufferPointer(start: p + y * stride, count: w)) }
     return (w, h, px)
 }
@@ -155,6 +164,31 @@ func personRequest() -> VNGeneratePersonSegmentationRequest {
     return r
 }
 
+/// The person finder's mask, or nil when it is empty or mostly half see-through (the word would ghost over the head).
+func sure(_ b: CVPixelBuffer?) -> CVPixelBuffer? {
+    guard let b else { return nil }
+    let m = grey(b)
+    guard headTop(m) != nil else { return nil }
+    var solid = 0, half = 0
+    for v in m.px { if v >= 224 { solid += 1 } else if v >= 32 { half += 1 } }
+    return Double(half) > unsure * Double(solid + half) ? nil : b
+}
+
+/// Everything that stands out from the background, for frames where the person finder fails.
+func foreground(_ handler: VNImageRequestHandler) throws -> CVPixelBuffer? {
+    let r = VNGenerateForegroundInstanceMaskRequest()
+    try handler.perform([r])
+    guard let found = r.results?.first, !found.allInstances.isEmpty else { return nil }
+    return try found.generateScaledMaskForImage(forInstances: found.allInstances, from: handler)
+}
+
+/// "3-5, 9" for frames 3, 4, 5 and 9.
+func spans(_ frames: [Int]) -> String {
+    var out: [(Int, Int)] = []
+    for f in frames { if let l = out.last, l.1 == f - 1 { out[out.count - 1].1 = f } else { out.append((f, f)) } }
+    return out.map { $0.0 == $0.1 ? "\($0.0)" : "\($0.0)-\($0.1)" }.joined(separator: ", ")
+}
+
 /// Looks at 9 frames. Returns the middle head-top and the lowest chin, as shares of the height.
 func findPerson(_ asset: AVAsset, _ duration: Double) async throws -> (head: CGFloat?, chin: CGFloat?) {
     let gen = AVAssetImageGenerator(asset: asset)
@@ -164,11 +198,12 @@ func findPerson(_ asset: AVAsset, _ duration: Double) async throws -> (head: CGF
         let t = CMTime(seconds: duration * (Double(i) + 0.5) / 9, preferredTimescale: 600)
         let image = try await gen.image(at: t).image
         let person = personRequest(), faces = VNDetectFaceRectanglesRequest()
-        try VNImageRequestHandler(cgImage: image).perform([person, faces])
+        let handler = VNImageRequestHandler(cgImage: image)
+        try handler.perform([person, faces])
         let face = faces.results?.max { $0.boundingBox.width < $1.boundingBox.width }?.boundingBox
         // The box can stop short of the chin, so allow 15% more.
         if let face { chins.append(1 - face.minY + face.height * 0.15) }
-        if let b = person.results?.first?.pixelBuffer, let top = headTop(grey(b), columns: (face?.minX ?? 0)...(face?.maxX ?? 1)) {
+        if let b = try sure(person.results?.first?.pixelBuffer) ?? foreground(handler), let top = headTop(grey(b), columns: (face?.minX ?? 0)...(face?.maxX ?? 1)) {
             heads.append(top)
         }
     }
@@ -238,19 +273,21 @@ func run() async throws {
     let word = try outline(o.word, font)
     // k is 1080x1920 units per font unit. sx/sy keeps letters in proportion on frames that are not 9:16.
     let ratio = word.box.height / word.box.width * sx / sy      // height over width, in those units
+    // A hidden tail changes the word ("joy" reads as "jov"), so words with tails stop at the top of the hair.
+    let deep = word.box.minY < -tailDepth ? 0 : tuck
     var room = wordMaxHeight
     if let b = o.wordBottom { room = min(room, b - safeTop) }
     else if let head {
         let wall = head * 1920 - safeTop
         guard wall > 0 else { throw Problem("No wall above the head inside the safe area. Film with more space above, or set --word-bottom.") }
-        room = min(room, wall < tuck * (1 / tuckShare - 1) ? wall / (1 - tuckShare) : wall + tuck, safeBottom - safeTop)
+        room = min(room, deep == 0 ? wall : wall < tuck * (1 / tuckShare - 1) ? wall / (1 - tuckShare) : wall + tuck, safeBottom - safeTop)
     } else { throw Problem("The mask is empty. Set --word-bottom.") }
     let w = min(wordWidth, room / ratio), h = w * ratio
     guard w / word.box.width * 1000 * sx / min(sx, sy) >= minFontSize else {
         throw Problem(w < wordWidth ? "Not enough wall above the head for \"\(o.word)\" to be readable. Film with more space above, or set --word-bottom."
                                     : "\"\(o.word)\" is too long to be readable on a phone. Use a shorter word.")
     }
-    let bottom = min(safeBottom, o.wordBottom ?? head! * 1920 + min(tuck, h * tuckShare))
+    let bottom = min(safeBottom, o.wordBottom ?? head! * 1920 + min(deep, h * tuckShare))
     let wordInk = CGRect(x: 540 - w / 2, y: bottom - h, width: w, height: h)
     let wordLayer = try layer(word.path, word.box, ink: scaled(wordInk), size: size, rgb: [0xf6, 0xf3, 0xee], shadow: 0)
 
@@ -328,7 +365,7 @@ func run() async throws {
     var pool: CVPixelBufferPool?
     CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey: Int(stored.width),
         kCVPixelBufferHeightKey: Int(stored.height), kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pool)
-    var count = 0, missed = 0, start: Double?
+    var count = 0, missed: [Int] = [], backup: [Int] = [], start: Double?
 
     func draw(_ sample: CMSampleBuffer) throws -> CMSampleBuffer {
         guard let input = CMSampleBufferGetImageBuffer(sample) else { throw Problem("Frame \(count) has no picture.") }
@@ -338,10 +375,13 @@ func run() async throws {
         var mask = testMask
         if mask == nil {
             try sequence.perform([request], on: input, orientation: upright)
-            if let b = request.results?.first?.pixelBuffer {
+            if let b = sure(request.results?.first?.pixelBuffer) {
                 mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()])
-                if headTop(grey(b)) == nil { missed += 1 }
-            } else { missed += 1 }
+            } else {
+                if let b = try foreground(VNImageRequestHandler(cvPixelBuffer: input, orientation: upright)) {
+                    mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()]); backup.append(count)
+                } else { missed.append(count) }
+            }
         }
         let fade = CGFloat(min(1, (time - start!) / fadeSeconds))
         func faded(_ i: CIImage) -> CIImage {
@@ -412,7 +452,8 @@ func run() async throws {
 
     print("Saved \(out.path)")
     print("\(count) frames. Word \"\(o.word)\" at \(place(wordInk))" + (frontInk.map { ". Number at \(place($0))" } ?? "") + " (1080x1920 units).")
-    if missed > 0 { print("Warning: no person found in \(missed) of \(count) frames, so the word is not hidden there. Check them.") }
+    if !backup.isEmpty { print("LOOK AT THESE FRAMES: the person finder failed in \(backup.count) of \(count), so everything in the foreground hides the word there: \(spans(backup)).") }
+    if !missed.isEmpty { print("DO NOT USE AS IS: nobody found in \(missed.count) of \(count) frames, so the word sits in front there: \(spans(missed)). Put the word on a plain part of the clip, or use a normal caption.") }
 }
 
 do { try await run() } catch { quit(error) }

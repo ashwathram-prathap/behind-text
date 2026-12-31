@@ -26,7 +26,9 @@ at. If nothing is found at all, it says DO NOT USE AS IS and names the frames. W
 **Tested:** pictures worked out by hand are compared with real output frames, covering layering, placement, length,
 sound, words with tails, naming frames where nobody is found, and refusing bad input. The clips are drawn and the person shapes are made up.
 
-**Not covered by these tests:** how well Vision, or the backup, cuts out a real person. There is no Lean proof, because this is mostly picture work.
+**Not covered by these tests:** how well Vision, or the backup, cuts out a real person. The backup on
+rotated clips, and the limit for a half see-through person, were only checked by hand. Flicker and raised hands were not
+checked. There is no Lean proof, because this is mostly picture work.
 
     python3 test_behind_text.py      # about a minute; needs ffmpeg with libx264 and libx265
 

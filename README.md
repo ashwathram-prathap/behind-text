@@ -1,0 +1,34 @@
+# behind-text
+
+Puts one large word behind the person in a video, and optionally a number in front. Runs on your Mac and uploads nothing.
+
+**This was built with AI.** A person set the goal and made the decisions. Claude wrote the code, tests, proofs and this page.
+
+## Use it
+
+Needs a Mac with Apple's command line tools (`xcode-select --install`).
+
+    ./behind-text clip.mov WORD out.mp4
+    ./behind-text clip.mov WORD out.mp4 --front 100
+    ./behind-text clip.mov WORD out.mp4 --word-bottom 700 --front-top 1400
+
+The word may not contain a digit, because a head could hide it. Put numbers in front. The positions are pixels from the top of a 1080x1920 frame, for when the automatic placement is wrong. The first run
+takes longer because it compiles the tool. Output is standard dynamic range, not HDR. Set `BEHIND_TEXT_FONT` to use
+another font file.
+
+Apple's Vision framework finds the person in each frame, so how clean the edges look depends on the footage. Watch the
+result before you post it.
+
+## What was checked
+
+**Tested:** pictures worked out by hand are compared with real output frames, covering layering, placement, length,
+sound and refusing bad input. The clips are drawn and the person shapes are made up.
+
+**Not tested:** how well Vision cuts out a real person. There is no Lean proof, because this is mostly picture work.
+
+    python3 test_behind_text.py      # about a minute; needs ffmpeg with libx264 and libx265
+
+## Licence
+
+The code is MIT. The included font, Inter Tight, is copyright 2022 The Inter Project Authors and keeps its own licence,
+the SIL Open Font License 1.1, in [font/OFL.txt](font/OFL.txt).

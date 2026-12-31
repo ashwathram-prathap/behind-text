@@ -1,0 +1,19 @@
+#!/bin/zsh
+# Put one large word behind the person in a video, and optionally a number in front. Makes a new file.
+#
+#   ./behind-text CLIP WORD OUT.mp4 [--front NUMBER] [--word-bottom Y] [--front-top Y]
+#
+# Y values are pixels from the top of a 1080x1920 frame, for when the automatic position is wrong.
+# Runs on this Mac; nothing is uploaded. BEHIND_TEXT_FONT can name another font file.
+set -eu
+here=${0:A:h}
+src=$here/behind-text.swift
+cache=${BEHIND_TEXT_CACHE:-$HOME/Library/Caches/behind-text}
+bin=$cache/behind-text-$(/usr/bin/shasum -a 256 "$src" | cut -c1-16)
+if [[ ! -x $bin ]]; then
+  mkdir -p "$cache"
+  /usr/bin/swiftc -O -swift-version 5 -suppress-warnings -o "$bin.$$" "$src"
+  mv -f "$bin.$$" "$bin"
+fi
+export BEHIND_TEXT_FONT="${BEHIND_TEXT_FONT:-$here/font/InterTight-Black.ttf}"
+exec "$bin" "$@"

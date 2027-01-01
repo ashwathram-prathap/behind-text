@@ -24,6 +24,7 @@ let minCap: CGFloat = 100             // smaller capitals than this are refused 
 let faceGap: CGFloat = 40, minFrontHeight: CGFloat = 90
 let fadeSeconds = 0.3                 // letters fade in from left to right; the text leaves in one frame
 let fadeEdge = 0.35                   // width of the soft edge that sweeps across, as a share of the line
+let shutter = 0.5                     // moving text blurs over this share of a frame, as a camera's shutter would
 let speck = 0.01                      // pieces of the mask smaller than this share of it are dirt, not people
 
 struct Problem: Error { let text: String; init(_ t: String) { text = t } }
@@ -35,12 +36,51 @@ func quit(_ error: Error) -> Never {
     _exit(1)
 }
 
+// MARK: Entrances
+
+/// Where one line is at a moment of its entrance, in 1080x1920 units. The default is its resting place.
+struct Pose: Equatable {
+    var x: CGFloat = 0, y: CGFloat = 0      // moved right and down by this much
+    var scale: CGFloat = 1                  // about the middle of the line
+    var blur: CGFloat = 0, opacity: CGFloat = 1
+    var below: CGFloat = 1                  // how much shows below the line's own bottom edge
+}
+
+/// An entrance starts `lead` seconds before the word is said and lasts `seconds`. Every one ends at the resting pose.
+/// calm: fade, focus. medium: rise, reveal. high: slide, land, slam.
+enum Entrance: String, CaseIterable {
+    case fade, focus, rise, reveal, slide, land, slam
+    var seconds: Double { switch self { case .fade: fadeSeconds; case .focus: 0.5; case .rise: 0.45; case .reveal: 0.35; case .slide: 0.4; case .land: 0.15; case .slam: 0.2 } }
+    var lead: Double { switch self { case .fade, .land: 0; case .focus, .rise, .reveal, .slide: 0.1; case .slam: 0.2 } }
+
+    /// `since` is seconds since the word was said. `line` is 0 or 1. The fade is drawn by `wiped` instead.
+    func pose(_ since: Double, line: Int, ink: CGRect) -> Pose {
+        let u = CGFloat(min(1, max(0, (since + lead) / seconds + 1e-9))), rest = 1 - u
+        var p = Pose()
+        if u >= 1 || self == .fade { return p }
+        if since + lead < -1e-6 { p.opacity = 0; return p }
+        switch self {
+        case .fade: break
+        case .focus: p.blur = 36 * rest * rest; p.scale = 1 + 0.06 * rest * rest; p.opacity = 1 - rest * rest
+        case .rise: p.y = 330 * pow(rest, 3); p.opacity = min(1, u / 0.35)
+        case .reveal: p.y = (ink.height + 24) * pow(rest, 3); p.below = max(0, 2 * u - 1)
+        case .slide: p.x = (line == 0 ? -(ink.maxX + 50) : 1130 - ink.minX) * pow(rest, 4)      // from just outside the frame
+        case .land: p.scale = 1 + 0.22 * pow(rest, 2)
+        case .slam: p.scale = 1 + 1.5 * (1 - u * u); p.opacity = min(1, u / 0.3)                  // still speeding up when it hits
+        }
+        return p
+    }
+    /// The whole picture jumps this much larger when a slammed line hits, and eases back in 0.2 s.
+    func bump(_ since: Double) -> CGFloat { self == .slam && since >= -1e-6 && since < 0.2 ? 0.035 * pow(1 - CGFloat(max(0, since)) / 0.2, 2) : 0 }
+}
+
 // MARK: Arguments
 
 struct Options {
     var clip = "", lines: [String] = [], out = ""
     var start = 0.0, second: Double?, end: Double?
     var front: String?, wordBottom: CGFloat?, frontTop: CGFloat?
+    var entrance = Entrance.fade
     var testMask: String?, testDump: String?, testFrame = 0
 }
 
@@ -69,6 +109,9 @@ func parse(_ args: [String]) throws -> Options {
         case "--start": o.start = try seconds(v, a)
         case "--second": o.second = try seconds(v, a)
         case "--end": o.end = try seconds(v, a)
+        case "--entrance":
+            guard let e = Entrance(rawValue: v) else { throw Problem("--entrance must be one of \(Entrance.allCases.map(\.rawValue).joined(separator: ", ")).") }
+            o.entrance = e
         // For test_behind_text.py: a grey PNG used instead of Vision, and unencoded pixels of one frame.
         case "--test-mask": o.testMask = v
         case "--test-dump": o.testDump = v
@@ -78,7 +121,7 @@ func parse(_ args: [String]) throws -> Options {
         i += 2
     }
     guard plain.count == 3 else {
-        throw Problem("Usage: behind-text CLIP \"FIRST / SECOND\" OUT.mp4 [--start S] [--second S] [--end S] [--front TEXT] [--word-bottom Y] [--front-top Y]")
+        throw Problem("Usage: behind-text CLIP \"FIRST / SECOND\" OUT.mp4 [--start S] [--second S] [--end S] [--entrance NAME] [--front TEXT] [--word-bottom Y] [--front-top Y]")
     }
     o.clip = plain[0]; o.out = plain[2]
     o.lines = plain[1].split(separator: "/", omittingEmptySubsequences: false).map {
@@ -298,7 +341,8 @@ func run() async throws {
     let length = range.duration.seconds, up = o.start, two = o.lines.count == 2 || o.front != nil
     let second = two ? o.second ?? up + secondAfter : up, down = o.end ?? length
     guard up <= second else { throw Problem("--second must not be before --start.") }
-    guard second + fadeSeconds < down else { throw Problem("The text would leave before it has faded in. Move --end later.") }
+    let entrance = o.entrance, first = up - entrance.lead      // when the first line starts to move
+    guard second - entrance.lead + entrance.seconds < down else { throw Problem("The text would leave before it has \(entrance == .fade ? "faded" : "come") in. Move --end later.") }
     guard down <= length + 0.05 else { throw Problem("--end is after the clip ends (\(String(format: "%.2f", length)) s).") }
 
     // Where the text goes, in 1080x1920 units.
@@ -430,15 +474,15 @@ func run() async throws {
         if start == nil { start = time }
         let picture = CIImage(cvPixelBuffer: input, options: [.colorSpace: NSNull()]).oriented(upright)
         var mask = testMask
-        let now = time - start!, near = now >= up - 0.5 && now <= down + 0.5      // a little early, so the finder settles
+        let now = time - start!, near = now >= first - 0.5 && now <= down + 0.5      // a little early, so the finder settles
         if mask == nil && near {
             try sequence.perform([request], on: input, orientation: upright)
             if let b = sure(request.results?.first?.pixelBuffer) {
                 mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()])
             } else {
                 if let b = try foreground(VNImageRequestHandler(cvPixelBuffer: input, orientation: upright)) {
-                    mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()]); if now >= up && now < down { backup.append(count) }
-                } else if now >= up && now < down { missed.append(count) }
+                    mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()]); if now >= first && now < down { backup.append(count) }
+                } else if now >= first && now < down { missed.append(count) }
             }
         }
         let t = time - start!
@@ -453,16 +497,48 @@ func run() async throws {
                 "inputPoint1": CIVector(x: clear, y: 0), "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)])!.outputImage!.cropped(to: frame)
             return i.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: ramp])
         }
+        // A line on its way in. Movement is averaged over the time the shutter is open, in steps of about 2 pixels.
+        func entering(_ i: CIImage, _ ink: CGRect, _ line: Int, _ from: Double) -> CIImage {
+            if entrance == .fade { return wiped(i, ink, from) }
+            let open = shutter / Double(max(fps, 1)), a = entrance.pose(t - from, line: line, ink: ink), b = entrance.pose(t - from + open, line: line, ink: ink)
+            if a == Pose() { return i }
+            if a.opacity == 0 && b.opacity == 0 { return CIImage.empty() }
+            let r = scaled(ink), middle = CGPoint(x: r.midX, y: size.height - r.midY)
+            let travel = max(abs(a.x - b.x) * sx, abs(a.y - b.y) * sy) + abs(a.scale - b.scale) * max(r.width, r.height) / 2
+            let steps = min(48, max(1, Int((travel / 2).rounded(.up))))
+            var sum: CIImage?
+            for n in 0..<steps {
+                let p = entrance.pose(t - from + open * Double(n) / Double(steps), line: line, ink: ink)
+                let move = CGAffineTransform(translationX: middle.x + p.x * sx, y: middle.y - p.y * sy).scaledBy(x: p.scale, y: p.scale).translatedBy(x: -middle.x, y: -middle.y)
+                // Only alpha is scaled: this filter works on colour before alpha is multiplied in.
+                let one = i.transformed(by: move).cropped(to: frame).applyingFilter("CIColorMatrix", parameters: [
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: p.opacity / CGFloat(steps))])
+                sum = sum.map { one.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: $0]) } ?? one
+            }
+            var made = sum!
+            if a.blur > 0 { made = made.applyingGaussianBlur(sigma: Double(a.blur * min(sx, sy))).cropped(to: frame) }
+            if a.below < 1 {      // a soft edge along the line's own bottom
+                let y = size.height - r.maxY, ramp = CIFilter(name: "CILinearGradient", parameters: [
+                    "inputPoint0": CIVector(x: 0, y: y - 4 * sy), "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
+                    "inputPoint1": CIVector(x: 0, y: y - 16 * sy), "inputColor1": CIColor(red: a.below, green: a.below, blue: a.below, alpha: a.below)])!.outputImage!.cropped(to: frame)
+                made = made.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: ramp])
+            }
+            return made
+        }
         let half = 0.5 / Double(max(fps, 1))      // the cut lands on the frame nearest --end
-        let shown = t >= up - 1e-6 && t < down - half || t >= up - 1e-6 && o.end == nil
+        let shown = t >= first - 1e-6 && (t < down - half || o.end == nil)
         var result = picture
         if shown {
-            for (i, l) in wordLayers.enumerated() { result = wiped(l, inks[i], i == 0 ? up : second).composited(over: result) }
+            for (i, l) in wordLayers.enumerated() { result = entering(l, inks[i], i, i == 0 ? up : second).composited(over: result) }
             if let m = mask {
                 let fit = m.samplingLinear().clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / m.extent.width, y: size.height / m.extent.height)).cropped(to: frame)
                 result = picture.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: fit])
             }
-            if let f = frontLayer { result = wiped(f, frontInk!, second).composited(over: result) }
+            if let f = frontLayer { result = entering(f, frontInk!, 1, second).composited(over: result) }
+            let bump = entrance.bump(t - up) + (two ? entrance.bump(t - second) : 0)
+            if bump > 0 {
+                result = result.clampedToExtent().transformed(by: CGAffineTransform(translationX: frame.midX, y: frame.midY).scaledBy(x: 1 + bump, y: 1 + bump).translatedBy(x: -frame.midX, y: -frame.midY)).cropped(to: frame)
+            }
         }
         if let prefix = o.testDump, count == o.testFrame {
             for (name, image) in [("source", picture), ("out", result)] {
@@ -522,7 +598,7 @@ func run() async throws {
 
     print("Saved \(out.path)")
     print("\(count) frames. \"\(said)\" at \(place(wordInk))" + (frontInk.map { ". Front text at \(place($0))" } ?? "") + " (1080x1920 units).")
-    print(String(format: "Up from %.2f to %.2f s. Hide the small captions for that time.", up, down))
+    print(String(format: "Up from %.2f to %.2f s. Hide the small captions for that time.", max(0, first), down))
     if down - up < 1 || down - up > 2 { print("Note: it is up for \(String(format: "%.1f", down - up)) s. The style is 1 to 2 s, leaving on a cut in the pause after the line.") }
     if !backup.isEmpty { print("LOOK AT THESE FRAMES: the person finder failed in \(backup.count) of \(count), so everything in the foreground hides the word there: \(spans(backup)).") }
     if !missed.isEmpty { print("DO NOT USE AS IS: nobody found in \(missed.count) of \(count) frames, so the word sits in front there: \(spans(missed)). Put the word on a plain part of the clip, or use a normal caption.") }

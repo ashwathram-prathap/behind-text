@@ -4,7 +4,11 @@
 #   ./behind-text CLIP "FIRST / SECOND" OUT.mp4 [--start S] [--second S] [--end S]     two lines behind (the usual)
 #   ./behind-text CLIP WORD OUT.mp4                                                    one word behind
 #   ./behind-text CLIP FIRST OUT.mp4 --front SECOND                                    second part, or a number, in front
-#   also: [--word-bottom Y] [--front-top Y]
+#   also: [--entrance NAME] [--word-bottom Y] [--front-top Y]
+#
+# How the words come in, by energy. Without --entrance they fade.
+#   calm: fade, focus      medium: rise, reveal      high: slide, land, slam
+# All but fade and land start to move 0.1 s before the word (slam 0.2 s), so hide the small captions from the time it prints.
 #
 # Times are seconds from the start of CLIP: when each part is said, and the cut in the pause after the line.
 # Y values are pixels from the top of a 1080x1920 frame, for when the automatic position is wrong.

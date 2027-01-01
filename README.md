@@ -14,9 +14,23 @@ Needs a Mac with Apple's command line tools (`xcode-select --install`).
     ./behind-text clip.mov WORD out.mp4 --front 100
 
 The times are seconds from the start of the clip: when each part is said, and when the text should leave. Each line fades
-in from left to right over 0.3 seconds, and all of it leaves in one frame. It looks best if that frame is a cut, in the
+in from left to right over 0.3 seconds unless you pick another entrance, and all of it leaves in one frame. It looks best if that frame is a cut, in the
 pause after the line. Without times, the text is up for the whole clip. The tool prints when the text is up, so you can
 hide your small captions for that time.
+
+`--entrance NAME` picks how each line comes in:
+
+| Energy | Name | What it does |
+|---|---|---|
+| Calm | `fade` | fades in from left to right, 0.3 s (the default) |
+| Calm | `focus` | goes from blurred to sharp, 0.5 s |
+| Medium | `rise` | comes up from behind the shoulders, 0.45 s |
+| Medium | `reveal` | comes up from behind its own bottom edge, 0.35 s |
+| High | `slide` | fast blurred slide, two lines from opposite sides, 0.4 s |
+| High | `land` | hits exactly on the word and settles, 0.15 s |
+| High | `slam` | starts huge and hits on the word, and the whole picture jumps |
+
+All but `fade` and `land` start to move slightly before the time you give: 0.1 s, or 0.2 s for `slam`.
 
 Text is set in white capitals with a soft shadow. Text behind may not contain a digit, because a head could hide it: put
 numbers in front. The last line tucks slightly behind the top of the hair, except when it has a Q, a J or a comma, because
@@ -32,11 +46,12 @@ at. If nothing is found at all, it says DO NOT USE AS IS and names the frames. W
 
 ## What was checked
 
-**Tested:** positions, sizes, times and the fade were worked out by hand and compared with real output frames. That covers
+**Tested:** positions, sizes, times and all seven entrances were worked out by hand and compared with real output frames. That covers
 layering, two lines, the clean exit, length, sound, rotation, letters with tails, naming frames where nobody is found, and
 refusing bad input. The clips are drawn and the person shapes are made up.
 
-**Checked by eye only:** one real clip of one person, with two lines.
+**Checked by eye only:** one real clip of one person, with two lines and each entrance. In `slam`, large letters passing
+behind dark hair left a faint light rim for a few frames.
 
 **Not covered by these tests:** how well Vision, or the backup, cuts out a real person. The backup on rotated clips, and
 the limit for a half see-through person, were only checked by hand. Flicker and raised hands were not checked. There is no

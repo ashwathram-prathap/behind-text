@@ -14,8 +14,22 @@
 # Y values are pixels from the top of a 1080x1920 frame, for when the automatic position is wrong.
 # Runs on this Mac; nothing is uploaded. BEHIND_TEXT_FONT can name another font file.
 set -eu
-if (( $# == 0 )) || [[ $1 == (-h|--help) ]]; then
+# -h or --help anywhere asks for the lines above, except as the value of an option (each takes one) or after --.
+help=0 value=0
+for a in "$@"; do
+  if (( value )); then value=0; continue; fi
+  case $a in
+    --) break ;;
+    -h|--help) help=1; break ;;
+    --*) value=1 ;;
+  esac
+done
+if (( $# == 0 || help )); then
   awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0
+fi
+swiftc=/usr/bin/swiftc
+if [[ $OSTYPE != darwin* || ! -x $swiftc ]]; then
+  print -u2 "behind-text: this needs a Mac with Apple's command line tools (xcode-select --install)."; exit 1
 fi
 here=${0:A:h}
 src=$here/behind-text.swift
@@ -23,7 +37,10 @@ cache=${BEHIND_TEXT_CACHE:-$HOME/Library/Caches/behind-text}
 bin=$cache/behind-text-$(/usr/bin/shasum -a 256 "$src" | cut -c1-16)
 if [[ ! -x $bin ]]; then
   mkdir -p "$cache"
-  /usr/bin/swiftc -O -swift-version 5 -suppress-warnings -o "$bin.$$" "$src"
+  if ! $swiftc -O -swift-version 5 -suppress-warnings -o "$bin.$$" "$src"; then
+    rm -f "$bin.$$"
+    print -u2 "behind-text: could not build the tool. It needs macOS 14 or later and Command Line Tools 15.3 or later."; exit 1
+  fi
   mv -f "$bin.$$" "$bin"
 fi
 export BEHIND_TEXT_FONT="${BEHIND_TEXT_FONT:-$here/font/LibreCaslonCondensed.ttf}"

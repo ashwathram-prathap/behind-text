@@ -14,6 +14,9 @@
 # Y values are pixels from the top of a 1080x1920 frame, for when the automatic position is wrong.
 # Runs on this Mac; nothing is uploaded. BEHIND_TEXT_FONT can name another font file.
 set -eu
+if (( $# == 0 )) || [[ $1 == (-h|--help) ]]; then
+  awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0
+fi
 here=${0:A:h}
 src=$here/behind-text.swift
 cache=${BEHIND_TEXT_CACHE:-$HOME/Library/Caches/behind-text}

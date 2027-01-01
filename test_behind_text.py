@@ -2,7 +2,7 @@
 
 Made-up masks and drawn clips only. How well Vision cuts out a real person is not tested here.
 """
-import hashlib, json, os, struct, subprocess, tempfile, unittest, zlib
+import hashlib, json, os, re, struct, subprocess, tempfile, unittest, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -318,6 +318,26 @@ class BehindText(unittest.TestCase):
         r = subprocess.run([TOOL, self.d / "leaves.mp4", "word", self.d / "leaves-out.mp4", "--word-bottom", "600"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout, r"DO NOT USE AS IS: nobody found in 6 of 18 frames.*: 12-17\.")
+
+    def test_warns_of_a_cut_or_a_hidden_word(self):
+        # Black for 15 frames, then white: one cut, at 15/30 = 0.50 s. The fade gains 255/30 = 8.5 a frame, which is not a cut.
+        enc = "-c:v libx264 -preset ultrafast -pix_fmt yuv420p".split()
+        ff("-f", "lavfi", "-i", f"color=black:s={W}x{H}:r=30", "-vf", "drawbox=c=white:t=fill:enable='gte(n,15)'", "-t", 1, *enc, self.d / "cut.mp4")
+        ff("-f", "lavfi", "-i", f"color=white:s={W}x{H}:r=30", "-vf", "fade=in:0:30", "-t", 1, *enc, self.d / "dawn.mp4")
+        png(self.d / "left.png", 108, 192, lambda y: bytes([255]) * 54 + bytes(54))     # a person over the left half
+        def said(clip, mask, *times):
+            r = subprocess.run([TOOL, self.d / clip, "warm", self.d / f"warn-{os.urandom(3).hex()}.mp4", "--word-bottom", "700",
+                                "--test-mask", self.d / mask, *times], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+        self.assertIn("the picture cuts at 0.50 s while", said("cut.mp4", "m0.png", "--start", "0.2", "--end", "0.9"))
+        for clip, *times in ("cut.mp4", "--start", "0", "--end", "0.5"), ("cut.mp4", "--start", "0.5", "--end", "0.9"), ("dawn.mp4", "--start", "0", "--end", "0.9"):
+            self.assertNotIn("LOOK", said(clip, "m0.png", *times), (clip, times))
+        # The word is centred, so half the frame is half its space.
+        half = said("dawn.mp4", "left.png", "--start", "0", "--end", "0.9")
+        share = int(re.search(r"people cover about (\d+)%", half)[1])
+        self.assertTrue(49 <= share <= 51, half)
+        self.assertIn("about 100%", said("dawn.mp4", "m255.png", "--start", "0", "--end", "0.9"))
 
     def test_other_sizes(self):
         ref = ink(self.run_tool("black.mp4", "ship", mask="m0.png", bottom=900, dump=True)[1][0::4], W, H)

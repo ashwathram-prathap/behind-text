@@ -279,11 +279,14 @@ func findPerson(_ asset: AVAsset, _ from: Double, _ to: Double) async throws -> 
         let person = personRequest(), faces = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: image)
         try handler.perform([person, faces])
-        let face = faces.results?.max { $0.boundingBox.width < $1.boundingBox.width }?.boundingBox
+        // Everyone close to the camera counts, so the word clears the highest head. Small faces far behind do not.
+        let boxes = (faces.results ?? []).map(\.boundingBox), widest = boxes.map(\.width).max() ?? 0
+        let near = boxes.filter { $0.width * 2 >= widest }
         // The box can stop short of the chin, so allow 15% more.
-        if let face { chins.append(1 - face.minY + face.height * 0.15) }
-        if let b = try sure(person.results?.first?.pixelBuffer) ?? foreground(handler), let top = headTop(grey(b), columns: (face?.minX ?? 0)...(face?.maxX ?? 1)) {
-            heads.append(top)
+        if let chin = near.map({ 1 - $0.minY + $0.height * 0.15 }).max() { chins.append(chin) }
+        if let b = try sure(person.results?.first?.pixelBuffer) ?? foreground(handler) {
+            let mask = grey(b), columns = near.isEmpty ? [0...1] : near.map { $0.minX...$0.maxX }
+            if let top = columns.compactMap({ headTop(mask, columns: $0) }).min() { heads.append(top) }
         }
     }
     return (heads.isEmpty ? nil : heads.sorted()[heads.count / 2], chins.max())
@@ -465,6 +468,15 @@ func run() async throws {
     CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey: Int(stored.width),
         kCVPixelBufferHeightKey: Int(stored.height), kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pool)
     var count = 0, missed: [Int] = [], backup: [Int] = [], start: Double?
+    var small: [UInt8]?, still = 255.0, cuts: [Double] = [], hidden: [Double] = []
+    /// An image squeezed to n x n pixels, red channel, 0 to 255.
+    func squeeze(_ i: CIImage, _ n: Int) -> [UInt8] {
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        let s = i.transformed(by: CGAffineTransform(translationX: -i.extent.minX, y: -i.extent.minY)).samplingLinear()
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(n) / i.extent.width, y: CGFloat(n) / i.extent.height))
+        context.render(s, toBitmap: &px, rowBytes: n * 4, bounds: CGRect(x: 0, y: 0, width: n, height: n), format: .RGBA8, colorSpace: nil)
+        return stride(from: 0, to: px.count, by: 4).map { px[$0] }
+    }
 
     func draw(_ sample: CMSampleBuffer) throws -> CMSampleBuffer {
         guard let input = CMSampleBufferGetImageBuffer(sample) else { throw Problem("Frame \(count) has no picture.") }
@@ -526,9 +538,21 @@ func run() async throws {
         let shown = t >= first - 1e-6 && (t < down - half || o.end == nil)
         var result = picture
         if shown {
+            // A picture cut: far more change than between the two frames before it.
+            let s = squeeze(picture, 32)
+            if let old = small {
+                let change = Double(zip(s, old).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }) / Double(s.count)
+                if change > 12 && change > 4 * still { cuts.append(t) }
+                still = change
+            } else { still = 0 }
+            small = s
             for (i, l) in wordLayers.enumerated() { result = entering(l, inks[i], i == 0 ? up : second).composited(over: result) }
             if let m = mask {
                 let fit = m.samplingLinear().clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / m.extent.width, y: size.height / m.extent.height)).cropped(to: frame)
+                if t >= (two ? second : up) + 0.5 || (t >= up && down - up < 1) {
+                    let r = scaled(wordInk), m = squeeze(fit.cropped(to: CGRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height)), 32)
+                    hidden.append(Double(m.reduce(0) { $0 + Int($1) }) / Double(255 * m.count))
+                }
                 result = picture.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: fit])
             }
             if let f = frontLayer { result = entering(f, frontInk!, second).composited(over: result) }
@@ -597,6 +621,9 @@ func run() async throws {
     print("\(count) frames. \"\(said)\" at \(place(wordInk))" + (frontInk.map { ". Front text at \(place($0))" } ?? "") + " (1080x1920 units).")
     print(String(format: "Up from %.2f to %.2f s. Hide the small captions for that time.", max(0, first), down))
     if down - up < 1 || down - up > 2 { print("Note: it is up for \(String(format: "%.1f", down - up)) s. The style is 1 to 2 s, leaving on a cut in the pause after the line.") }
+    if !cuts.isEmpty { print("LOOK AT THIS: the picture cuts at \(cuts.map { String(format: "%.2f", $0) }.joined(separator: ", ")) s while the word is up. It was placed for one shot, so end it on the cut, or start it there.") }
+    let share = hidden.isEmpty ? 0 : hidden.reduce(0, +) / Double(hidden.count)
+    if share > 0.35 { print("LOOK AT THIS: people cover about \(Int((share * 100).rounded()))% of the word's space, so it may be hard to read. Raise it with a smaller --word-bottom.") }
     if !backup.isEmpty { print("LOOK AT THESE FRAMES: the person finder failed in \(backup.count) of \(count), so everything in the foreground hides the word there: \(spans(backup)).") }
     if !missed.isEmpty { print("DO NOT USE AS IS: nobody found in \(missed.count) of \(count) frames, so the word sits in front there: \(spans(missed)). Put the word on a plain part of the clip, or use a normal caption.") }
 }

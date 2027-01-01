@@ -40,31 +40,29 @@ func quit(_ error: Error) -> Never {
 
 /// Where one line is at a moment of its entrance, in 1080x1920 units. The default is its resting place.
 struct Pose: Equatable {
-    var x: CGFloat = 0, y: CGFloat = 0      // moved right and down by this much
+    var y: CGFloat = 0                      // moved down by this much
     var scale: CGFloat = 1                  // about the middle of the line
-    var blur: CGFloat = 0, opacity: CGFloat = 1
+    var opacity: CGFloat = 1
     var below: CGFloat = 1                  // how much shows below the line's own bottom edge
 }
 
 /// An entrance starts `lead` seconds before the word is said and lasts `seconds`. Every one ends at the resting pose.
-/// calm: fade, focus. medium: rise, reveal. high: slide, land, slam.
+/// calm: fade. medium: rise, reveal. high: land, slam.
 enum Entrance: String, CaseIterable {
-    case fade, focus, rise, reveal, slide, land, slam
-    var seconds: Double { switch self { case .fade: fadeSeconds; case .focus: 0.5; case .rise: 0.45; case .reveal: 0.35; case .slide: 0.4; case .land: 0.15; case .slam: 0.2 } }
-    var lead: Double { switch self { case .fade, .land: 0; case .focus, .rise, .reveal, .slide: 0.1; case .slam: 0.2 } }
+    case fade, rise, reveal, land, slam
+    var seconds: Double { switch self { case .fade: fadeSeconds; case .rise: 0.45; case .reveal: 0.35; case .land: 0.15; case .slam: 0.2 } }
+    var lead: Double { switch self { case .fade, .land: 0; case .rise, .reveal: 0.1; case .slam: 0.2 } }
 
-    /// `since` is seconds since the word was said. `line` is 0 or 1. The fade is drawn by `wiped` instead.
-    func pose(_ since: Double, line: Int, ink: CGRect) -> Pose {
+    /// `since` is seconds since the word was said. The fade is drawn by `wiped` instead.
+    func pose(_ since: Double, ink: CGRect) -> Pose {
         let u = CGFloat(min(1, max(0, (since + lead) / seconds + 1e-9))), rest = 1 - u
         var p = Pose()
         if u >= 1 || self == .fade { return p }
         if since + lead < -1e-6 { p.opacity = 0; return p }
         switch self {
         case .fade: break
-        case .focus: p.blur = 36 * rest * rest; p.scale = 1 + 0.06 * rest * rest; p.opacity = 1 - rest * rest
         case .rise: p.y = 330 * pow(rest, 3); p.opacity = min(1, u / 0.35)
         case .reveal: p.y = (ink.height + 24) * pow(rest, 3); p.below = max(0, 2 * u - 1)
-        case .slide: p.x = (line == 0 ? -(ink.maxX + 50) : 1130 - ink.minX) * pow(rest, 4)      // from just outside the frame
         case .land: p.scale = 1 + 0.22 * pow(rest, 2)
         case .slam: p.scale = 1 + 1.5 * (1 - u * u); p.opacity = min(1, u / 0.3)                  // still speeding up when it hits
         }
@@ -498,25 +496,24 @@ func run() async throws {
             return i.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: ramp])
         }
         // A line on its way in. Movement is averaged over the time the shutter is open, in steps of about 2 pixels.
-        func entering(_ i: CIImage, _ ink: CGRect, _ line: Int, _ from: Double) -> CIImage {
+        func entering(_ i: CIImage, _ ink: CGRect, _ from: Double) -> CIImage {
             if entrance == .fade { return wiped(i, ink, from) }
-            let open = shutter / Double(max(fps, 1)), a = entrance.pose(t - from, line: line, ink: ink), b = entrance.pose(t - from + open, line: line, ink: ink)
+            let open = shutter / Double(max(fps, 1)), a = entrance.pose(t - from, ink: ink), b = entrance.pose(t - from + open, ink: ink)
             if a == Pose() { return i }
             if a.opacity == 0 && b.opacity == 0 { return CIImage.empty() }
             let r = scaled(ink), middle = CGPoint(x: r.midX, y: size.height - r.midY)
-            let travel = max(abs(a.x - b.x) * sx, abs(a.y - b.y) * sy) + abs(a.scale - b.scale) * max(r.width, r.height) / 2
+            let travel = abs(a.y - b.y) * sy + abs(a.scale - b.scale) * max(r.width, r.height) / 2
             let steps = min(48, max(1, Int((travel / 2).rounded(.up))))
             var sum: CIImage?
             for n in 0..<steps {
-                let p = entrance.pose(t - from + open * Double(n) / Double(steps), line: line, ink: ink)
-                let move = CGAffineTransform(translationX: middle.x + p.x * sx, y: middle.y - p.y * sy).scaledBy(x: p.scale, y: p.scale).translatedBy(x: -middle.x, y: -middle.y)
+                let p = entrance.pose(t - from + open * Double(n) / Double(steps), ink: ink)
+                let move = CGAffineTransform(translationX: middle.x, y: middle.y - p.y * sy).scaledBy(x: p.scale, y: p.scale).translatedBy(x: -middle.x, y: -middle.y)
                 // Only alpha is scaled: this filter works on colour before alpha is multiplied in.
                 let one = i.transformed(by: move).cropped(to: frame).applyingFilter("CIColorMatrix", parameters: [
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: p.opacity / CGFloat(steps))])
                 sum = sum.map { one.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: $0]) } ?? one
             }
             var made = sum!
-            if a.blur > 0 { made = made.applyingGaussianBlur(sigma: Double(a.blur * min(sx, sy))).cropped(to: frame) }
             if a.below < 1 {      // a soft edge along the line's own bottom
                 let y = size.height - r.maxY, ramp = CIFilter(name: "CILinearGradient", parameters: [
                     "inputPoint0": CIVector(x: 0, y: y - 4 * sy), "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
@@ -529,12 +526,12 @@ func run() async throws {
         let shown = t >= first - 1e-6 && (t < down - half || o.end == nil)
         var result = picture
         if shown {
-            for (i, l) in wordLayers.enumerated() { result = entering(l, inks[i], i, i == 0 ? up : second).composited(over: result) }
+            for (i, l) in wordLayers.enumerated() { result = entering(l, inks[i], i == 0 ? up : second).composited(over: result) }
             if let m = mask {
                 let fit = m.samplingLinear().clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / m.extent.width, y: size.height / m.extent.height)).cropped(to: frame)
                 result = picture.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: fit])
             }
-            if let f = frontLayer { result = entering(f, frontInk!, 1, second).composited(over: result) }
+            if let f = frontLayer { result = entering(f, frontInk!, second).composited(over: result) }
             let bump = entrance.bump(t - up) + (two ? entrance.bump(t - second) : 0)
             if bump > 0 {
                 result = result.clampedToExtent().transformed(by: CGAffineTransform(translationX: frame.midX, y: frame.midY).scaledBy(x: 1 + bump, y: 1 + bump).translatedBy(x: -frame.midX, y: -frame.midY)).cropped(to: frame)

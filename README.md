@@ -23,10 +23,8 @@ hide your small captions for that time.
 | Energy | Name | What it does |
 |---|---|---|
 | Calm | `fade` | fades in from left to right, 0.3 s (the default) |
-| Calm | `focus` | goes from blurred to sharp, 0.5 s |
 | Medium | `rise` | comes up from behind the shoulders, 0.45 s |
 | Medium | `reveal` | comes up from behind its own bottom edge, 0.35 s |
-| High | `slide` | fast blurred slide, two lines from opposite sides, 0.4 s |
 | High | `land` | hits exactly on the word and settles, 0.15 s |
 | High | `slam` | starts huge and hits on the word, and the whole picture jumps |
 
@@ -46,7 +44,7 @@ at. If nothing is found at all, it says DO NOT USE AS IS and names the frames. W
 
 ## What was checked
 
-**Tested:** positions, sizes, times and all seven entrances were worked out by hand and compared with real output frames. That covers
+**Tested:** positions, sizes, times and all five entrances were worked out by hand and compared with real output frames. That covers
 layering, two lines, the clean exit, length, sound, rotation, letters with tails, naming frames where nobody is found, and
 refusing bad input. The clips are drawn and the person shapes are made up.
 

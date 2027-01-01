@@ -180,7 +180,7 @@ class BehindText(unittest.TestCase):
         mean = lambda a, b, n: ((1 - a) ** (n + 1) - (1 - b) ** (n + 1)) / ((n + 1) * (b - a))
         rest = at("fade", 20); l, t, r, b = ink(rest[1][0::4], W, H); mass, mx, my = weigh(rest[1][0::4])
         # Every entrance: nothing early, and once in, the very same picture as the fade. (starts, first frame at rest)
-        for name, start, done in ("fade", 6, 15), ("focus", 3, 18), ("rise", 3, 17), ("reveal", 3, 14), ("slide", 3, 15), ("land", 6, 11), ("slam", 0, 12):
+        for name, start, done in ("fade", 6, 15), ("rise", 3, 17), ("reveal", 3, 14), ("land", 6, 11), ("slam", 0, 12):
             with self.subTest(entrance=name):
                 if start: self.assertIsNone(ink(plane(name, start - 1), W, H))
                 self.assertIsNotNone(ink(plane(name, start + 2), W, H))
@@ -191,19 +191,10 @@ class BehindText(unittest.TestCase):
                     for f in (start + 1, (start + done) // 2):
                         src, out = at(name, f, mask="m255.png", clip="blocks-long.mp4")
                         self.assertEqual(src, out)
-        # Slide: from just outside the left edge, 50 past it, times (1-u)^4 over 0.4 s from 0.1 s. Frame 9 is u = 0.5.
         half = lambda since, seconds: (since / seconds, (since + 1 / 60) / seconds)
-        k = mean(*half(0.2, 0.4), 4)
-        got = weigh(plane("slide", 9))
-        self.assertAlmostEqual(got[1], mx - (r + 50) * k, delta=1); self.assertAlmostEqual(got[2], my, delta=0.5); self.assertAlmostEqual(got[0] / mass, 1, delta=0.02)
-        # The second line comes the other way. Lines 705 to 900 and 484.65 to 679.65, both said at 0.2 and 0.3.
-        two = ("--start", "0.1", "--second", "0.2", "--end", "1")
-        done, moving = (plane("slide", f, "hh / hh", more=two) for f in (20, 9))
-        L = ink(done[690 * W:], W, H - 690)[0]
-        self.assertAlmostEqual(weigh(moving, 690)[1], weigh(done, 690)[1] + (1130 - L) * k, delta=1)
         # A second line is absent until it starts to move, though the first is already up. Said at 0.1 and 0.6 (frame 18).
         late = ("--start", "0.1", "--second", "0.6", "--end", "1.15")
-        for name, start in ("focus", 15), ("rise", 15), ("reveal", 15), ("slide", 15), ("land", 18), ("slam", 12):
+        for name, start in ("rise", 15), ("reveal", 15), ("land", 18), ("slam", 12):
             with self.subTest(second=name):
                 self.assertIsNone(ink(plane(name, start - 1, "hh / hh", more=late)[690 * W:], W, H - 690))
                 low = lambda f: sum(plane(name, f, "hh / hh", more=late)[800 * W:])
@@ -215,11 +206,6 @@ class BehindText(unittest.TestCase):
         # reached 630 + 294 x 8/27 = 717.1, and nothing shows more than 16 below the resting bottom.
         box = ink(plane("reveal", 6), W, H)
         self.assertAlmostEqual(box[1], 717.1, delta=3); self.assertLessEqual(box[3], 917); self.assertGreater(box[3], 900)
-        # Focus: u = 0.4 at frame 9, so 1 - 0.36 = 0.64 solid and 1 + 0.06 x 0.36 = 1.0216 as large. A blur moves light
-        # about and loses none, so the total is 0.64 x 1.0216 squared, and the middle stays put.
-        p = plane("focus", 9); got = weigh(p)
-        self.assertAlmostEqual(got[0] / mass, 0.64 * 1.0216 ** 2, delta=0.02); self.assertAlmostEqual(got[1], mx, delta=0.5); self.assertAlmostEqual(got[2], my, delta=0.5)
-        self.assertLess(max(p), 255 * 0.64 + 2)
         # Land: 1.22 as large on the word itself, about its own middle (765).
         box = ink(plane("land", 6), W, H)
         for got, want in zip(box, (mx - (mx - l) * 1.22, 765 - 135 * 1.22, mx + (r - mx) * 1.22, 765 + 135 * 1.22)): self.assertAlmostEqual(got, want, delta=2.5)
@@ -235,7 +221,8 @@ class BehindText(unittest.TestCase):
             for x, y in ((270, 320), (2, 2)) if i == 0 else ((270 + 540 * (i % 2), 320 + 640 * (i // 2)),):
                 p = (y * W + x) * 4
                 for g, w in zip(out[p:p + 3], colour): self.assertAlmostEqual(g, w, delta=3)
-        self.assertIn("must be one of", self.run_tool("black.mp4", "hh", "--entrance", "bounce", mask="m0.png", bottom=900, ok=False))
+        for gone in "bounce", "focus", "slide":      # focus and slide were tried and dropped
+            self.assertIn("must be one of fade, rise, reveal, land, slam", self.run_tool("black.mp4", "hh", "--entrance", gone, mask="m0.png", bottom=900, ok=False))
         self.assertIn("come in", self.run_tool("black.mp4", "hh", "--start", "0.05", "--end", "0.3", "--entrance", "rise", mask="m0.png", bottom=900, ok=False))
 
     def test_two_lines_and_their_times(self):

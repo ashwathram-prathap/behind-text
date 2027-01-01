@@ -1,12 +1,15 @@
 """Checks behind-text against answers worked out here, not taken from the tool.
 
 Made-up masks and drawn clips only. How well Vision cuts out a real person is not tested here.
+BehindText drives the compiled tool, so it needs a Mac and is skipped elsewhere. Wrapper checks the script
+./behind-text and runs on any machine with zsh. Font and FitModel are skipped without fontTools or Lean.
 """
-import hashlib, json, os, re, struct, subprocess, tempfile, unittest, zlib
+import hashlib, json, os, random, re, shutil, struct, subprocess, sys, tempfile, unittest, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "behind-text"
+MAC = sys.platform == "darwin" and os.access("/usr/bin/swiftc", os.X_OK)
 W, H = 1080, 1920
 LEFT, RIGHT, TOP, BOTTOM = 65, 1015, 270, 1248       # the safe area, on a 1080x1920 frame
 TEXT = (255, 255, 255)                               # white
@@ -46,6 +49,10 @@ def ink(plane, w, h, threshold=8):
 class BehindText(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not MAC:
+            raise unittest.SkipTest("these tests run the compiled tool, which needs a Mac with Apple's command line tools")
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            raise unittest.SkipTest("these tests need ffmpeg and ffprobe (with libx264 and libx265) to draw their clips")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         d = cls.d = Path(cls.tmp.name)
@@ -419,6 +426,194 @@ class BehindText(unittest.TestCase):
         self.assertIn("wall", self.run_tool("black.mp4", "word", mask="m255.png", ok=False))
         self.assertIn("No person", self.run_tool("black.mp4", "word", ok=False))          # real Vision, empty picture
         self.assertEqual(list(self.d.glob(".behind-text*")), [])
+
+
+# A stand-in for Apple's compiler. It "builds" a program that writes down the arguments and the font it was given.
+FAKE_PROGRAM = """#!%s
+import json, os, sys
+json.dump({"args": sys.argv[1:], "font": os.environ.get("BEHIND_TEXT_FONT")}, open(os.environ["BT_RECORD"], "w"))
+""" % sys.executable
+FAKE_COMPILER = """#!%s
+import os, sys
+out = sys.argv[sys.argv.index("-o") + 1]
+with open(os.environ["BT_BUILDS"], "a") as f: f.write(out + "\\n")
+if os.environ.get("BT_BUILD_FAILS"):
+    open(out, "w").write("half a program")
+    sys.exit("error: this is not Swift")
+open(out, "w").write(%r)
+os.chmod(out, 0o755)
+""" % (sys.executable, FAKE_PROGRAM)
+
+
+def wants_help(args):
+    """The rule, written from the tool's own grammar: every option starts with -- and takes one value, and a bare --
+    ends the options. Help is asked for by -h or --help anywhere that is not an option's value and not after --."""
+    if not args: return True
+    i = 0
+    while i < len(args):
+        if args[i] == "--": return False
+        if args[i] in ("-h", "--help"): return True
+        i += 2 if args[i].startswith("--") else 1
+    return False
+
+
+@unittest.skipUnless(os.access("/bin/zsh", os.X_OK), "the script ./behind-text is written for /bin/zsh, which is not here")
+class Wrapper(unittest.TestCase):
+    """The script ./behind-text. No video and no Swift: the compiler is a stand-in where one is needed."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.d = Path(cls.tmp.name).resolve()                 # on a Mac the temporary folder is reached through a link
+        # The instructions are the comment at the top of the script, read here without the script's help.
+        lines = TOOL.read_text().split("\n")[1:]
+        top = lines[:next(i for i, l in enumerate(lines) if not l.startswith("#"))]
+        cls.help = "".join(re.sub(r"^# ?", "", l) + "\n" for l in top)
+        assert "--entrance" in cls.help and "OUT.mp4" in cls.help and len(top) >= 14
+        # A copy of the script in a folder with a space and an accent, with only the compiler swapped for the stand-in
+        # and the check for a Mac turned off. Everything else is the script as shipped.
+        cls.here = cls.d / "a folder é"; cls.here.mkdir()
+        fake = cls.d / "fake-swiftc"; fake.write_text(FAKE_COMPILER); fake.chmod(0o755)
+        text = TOOL.read_text()
+        assert "/usr/bin/swiftc" in text
+        (cls.here / "behind-text").write_text(text.replace("/usr/bin/swiftc", str(fake)).replace("$OSTYPE != darwin*", "$OSTYPE == no-such-system"))
+        (cls.here / "behind-text").chmod(0o755)
+        shutil.copy(TOOL.parent / "behind-text.swift", cls.here)
+
+    def env(self, home, **more):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("BEHIND_TEXT_", "BT_"))}
+        return {**e, "HOME": str(home), **{k: str(v) for k, v in more.items()}}
+
+    def copy(self, args, home, **more):
+        """Runs the copy. Returns the finished process and what the stand-in program wrote down, or None."""
+        record = self.d / "record.json"; record.unlink(missing_ok=True)
+        r = subprocess.run([str(self.here / "behind-text"), *args], capture_output=True, text=True, timeout=60,
+                           env=self.env(home, BT_RECORD=record, BT_BUILDS=self.d / "builds.txt", **more))
+        return r, json.loads(record.read_text()) if record.exists() else None
+
+    def test_help_anywhere(self):
+        home = self.d / "home-help"; home.mkdir()
+        for args in [], ["-h"], ["--help"], ["clip.mov", "WORD", "out.mp4", "-h"], ["clip.mov", "WORD", "out.mp4", "--help"], \
+                ["clip.mov", "--start", "1", "--help", "WORD", "out.mp4"], ["clip.mov", "--front", "100", "-h"]:
+            with self.subTest(args=args):
+                r = subprocess.run([str(TOOL), *args], capture_output=True, text=True, timeout=60, env=self.env(home))
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, self.help, ""))
+        self.assertEqual(list(home.iterdir()), [], "asking for help must not make folders")
+        # Not a request for help: the value of an option, and anything after --. These reach the program as typed.
+        for args in ["clip.mov", "word", "out.mp4", "--front", "--help"], ["clip.mov", "word", "out.mp4", "--front", "-h"], \
+                ["clip.mov", "--", "-h", "out.mp4"], ["--", "--help", "b", "c"]:
+            with self.subTest(args=args):
+                r, got = self.copy(args, home)
+                self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+                self.assertEqual(got["args"], args)
+
+    @unittest.skipIf(MAC, "this machine is a Mac with the compiler, so there is nothing to refuse")
+    def test_says_it_needs_a_mac_and_leaves_nothing(self):
+        for name, more in ("home-plain", {}), ("home-cache", {"BEHIND_TEXT_CACHE": self.d / "home-cache" / "my cache"}):
+            with self.subTest(name):
+                home = self.d / name; home.mkdir()
+                r = subprocess.run([str(TOOL), "clip.mov", "WORD", "out.mp4"], capture_output=True, text=True, timeout=60,
+                                   cwd=home, env=self.env(home, **more))
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr.count("\n"), 1, r.stderr)
+                self.assertRegex(r.stderr, r"^behind-text: .*\bMac\b.*xcode-select --install")
+                self.assertEqual(list(home.iterdir()), [], "no cache folder, and nothing else, may be left behind")
+
+    def test_arguments_reach_the_program_unchanged(self):
+        home = self.d / "home-args"; home.mkdir()
+        font = str(self.here / "font" / "LibreCaslonCondensed.ttf")
+        fixed = [["clip one.mov", "FIRST / SECOND", "out.mp4", "--start", "2.1"], ["a'b", 'c"d', "$(touch canary).mp4"], ["`touch canary`", "*", "~"],
+                 ["line\nbreak", "tab\there", ""], ["-x", "--front", "-12", "😀 字 é"], ["$HOME", "${0}", "a;b|c&d>e<f"], ["w" * 100000, "\\", "!"]]
+        rng = random.Random(20270101)
+        pieces = ["-h", "--help", "--", "--front", "--start", "--end", "-", "", " ", "\n", "\t", "'", '"', "\\", "$(touch canary)", "`touch canary`", "*", "?",
+                  "~", ";", "|", "&", "$x", "${y}", "#", "!", "é", "字", "😀", "a b", "clip.mov", "WORD", "out.mp4", "0.5", "-1", "--word-bottom"]
+        chars = "abcXYZ019 -_./\\'\"$`*?[]{}()<>|&;!#~=%^\n\té字😀"
+        def one():
+            return [rng.choice(pieces) if rng.random() < 0.6 else "".join(rng.choice(chars) for _ in range(rng.randint(0, 12)))
+                    for _ in range(rng.randint(1, 7))]
+        cases = fixed + [one() for _ in range(300)]
+        helped = 0
+        for args in cases:
+            with self.subTest(args=args):
+                r, got = self.copy(args, home)
+                if wants_help(args):
+                    helped += 1
+                    self.assertEqual((r.returncode, r.stdout, got), (0, self.help, None), r.stderr)
+                else:
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                    self.assertEqual(got, {"args": args, "font": font})
+        self.assertTrue(30 <= helped <= len(cases) - 30, helped)                     # both outcomes are well covered
+        self.assertFalse(any(wants_help(a) for a in fixed))
+        self.assertEqual([p for p in (self.here, home, Path.cwd()) if (p / "canary").exists()], [], "something ran a shell")
+        # Built once, for all of those runs, into the usual cache folder. Another font file is passed on when named.
+        cache = home / "Library" / "Caches" / "behind-text"
+        self.assertEqual(len(list(cache.iterdir())), 1)
+        builds = [l for l in (self.d / "builds.txt").read_text().split("\n") if l.startswith(str(cache))]
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(self.copy(["a", "b", "c"], home, BEHIND_TEXT_FONT="/some where/else.ttf")[1]["font"], "/some where/else.ttf")
+
+    def test_a_failed_build_says_what_is_needed_and_leaves_no_program(self):
+        home = self.d / "home-fail"; home.mkdir(); cache = self.d / "cache fail"
+        r, got = self.copy(["a", "b", "c"], home, BEHIND_TEXT_CACHE=cache, BT_BUILD_FAILS=1)
+        self.assertNotEqual(r.returncode, 0); self.assertIsNone(got)
+        self.assertIn("this is not Swift", r.stderr)                                 # the compiler's own words are kept
+        self.assertRegex(r.stderr, r"behind-text: .*macOS 14 .*15\.3")
+        self.assertEqual(list(cache.iterdir()), [], "half a program was left in the cache")
+        r, got = self.copy(["a", "b", "c"], home, BEHIND_TEXT_CACHE=cache)           # and the next run builds again
+        self.assertEqual((r.returncode, got and got["args"]), (0, ["a", "b", "c"]), r.stderr)
+        self.assertEqual(list(home.iterdir()), [], "BEHIND_TEXT_CACHE was set, so nothing belongs in the home folder")
+
+
+class Font(unittest.TestCase):
+    """What the README says about the included font, measured with fontTools and not with the tool."""
+    def test_the_characters_the_readme_names_have_tails(self):
+        try:
+            from fontTools.ttLib import TTFont
+            from fontTools.varLib.instancer import instantiateVariableFont
+            from fontTools.pens.boundsPen import BoundsPen
+        except ImportError:
+            self.skipTest("fontTools is not installed (pip install fonttools)")
+        f = TTFont(TOOL.parent / "font" / "LibreCaslonCondensed.ttf")
+        self.assertEqual({a.axisTag: (a.minValue, a.maxValue) for a in f["fvar"].axes}, {"wght": (400, 700)})     # the tool asks for weight 700
+        name = f["name"].getDebugName
+        f = instantiateVariableFont(f, {"wght": 700})
+        glyphs, cmap, per = f.getGlyphSet(), f.getBestCmap(), 1000 / f["head"].unitsPerEm
+        def lowest(c):
+            pen = BoundsPen(glyphs); glyphs[cmap[ord(c)]].draw(pen)
+            return pen.bounds[1] * per
+        # The tool keeps a last line whole when something in it reaches more than 50 below the line, at 1000 points.
+        for c in "QJ,;()[]ÇŞĄĘ":
+            with self.subTest(c): self.assertLess(lowest(c), -50)
+        for c in "ABCDEFGHIKLMNOPRSTUVWXYZ&!?'-:ÉÜÑ":
+            with self.subTest(c): self.assertGreater(lowest(c), -50)
+        # The README lists the plain-keyboard characters with tails. Its list is compared with the font, both ways.
+        deep = {c for c in map(chr, range(33, 127)) if c == c.upper() and not c.isdigit() and c != "/" and lowest(c) < -50}
+        self.assertEqual(deep, set("QJ,;()[]{}$@_|\\"))
+        listed = (TOOL.parent / "README.md").read_text().partition("In the included font, on a plain keyboard")[2].partition("\n\n")[0]
+        self.assertEqual(set(re.findall(r"`(.)`", listed)), deep)
+        # The README names the font the file says it is, and the licence file is the one the font points to.
+        self.assertEqual(name(1), "Libre Caslon Condensed")
+        self.assertIn("SIL Open Font License, Version 1.1", name(13))
+        self.assertIn("The Libre Caslon Condensed Project Authors", (TOOL.parent / "font" / "OFL.txt").read_text().split("\n")[0])
+        self.assertIn("Libre Caslon Condensed", (TOOL.parent / "README.md").read_text())
+
+
+class FitModel(unittest.TestCase):
+    """Fit.lean is a model of the placement sums. This only checks that it still compiles, with nothing assumed."""
+    def test_the_lean_model_compiles(self):
+        lean = os.environ.get("LEAN") or shutil.which("lean")
+        if not lean: self.skipTest("Lean 4 is not installed (or name it with LEAN=/path/to/lean)")
+        source = TOOL.parent / "Fit.lean"
+        r = subprocess.run([lean, str(source)], capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("sorry", re.sub(r"(?s)/-.*?-/", "", source.read_text()))
+        self.assertNotIn("sorry", r.stdout + r.stderr)
+        reports = re.findall(r"'(\w+)' (does not depend on any axioms|depends on axioms: \[([^\]]*)\])", r.stdout)
+        self.assertEqual(len(reports), len(re.findall(r"(?m)^theorem ", source.read_text())), "every theorem must report its axioms")
+        for name, _, axioms in reports:
+            with self.subTest(name):
+                self.assertLessEqual(set(filter(None, re.split(r",\s*", axioms))), {"propext", "Classical.choice", "Quot.sound"})
 
 
 if __name__ == "__main__":

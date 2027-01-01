@@ -1,6 +1,7 @@
 # behind-text
 
-Puts one large word behind the person in a video, and optionally a number in front. Runs on your Mac and uploads nothing.
+Puts a big word, or a short phrase on two lines, behind the person in a video. A second part or a number can go in front.
+Runs on your Mac and uploads nothing.
 
 **This was built with AI.** A person set the goal and made the decisions. Claude wrote the code, tests and this page.
 
@@ -8,31 +9,42 @@ Puts one large word behind the person in a video, and optionally a number in fro
 
 Needs a Mac with Apple's command line tools (`xcode-select --install`).
 
+    ./behind-text clip.mov "FIRST / SECOND" out.mp4 --start 2.1 --second 2.5 --end 3.6
     ./behind-text clip.mov WORD out.mp4
     ./behind-text clip.mov WORD out.mp4 --front 100
-    ./behind-text clip.mov WORD out.mp4 --word-bottom 700 --front-top 1400
 
-The word may not contain a digit, because a head could hide it. Put numbers in front. Words with g, j, p, q or y stop at
-the top of the hair, because a hidden tail changes the word. The positions are pixels from the top of a 1080x1920 frame,
-for when the automatic placement is wrong. The first run takes longer because it compiles the tool. Output is standard
-dynamic range, not HDR. Set `BEHIND_TEXT_FONT` to use another font file.
+The times are seconds from the start of the clip: when each part is said, and when the text should leave. Each line fades
+in from left to right over 0.3 seconds, and all of it leaves in one frame. It looks best if that frame is a cut, in the
+pause after the line. Without times, the text is up for the whole clip. The tool prints when the text is up, so you can
+hide your small captions for that time.
+
+Text is set in white capitals with a soft shadow. Text behind may not contain a digit, because a head could hide it: put
+numbers in front. The last line tucks slightly behind the top of the hair, except when it has a Q, a J or a comma, because
+a hidden tail changes the word.
+
+`--word-bottom` and `--front-top` set positions in pixels from the top of a 1080x1920 frame, for when the automatic
+placement is wrong. The first run takes longer because it compiles the tool. Output is standard dynamic range, not HDR.
+Set `BEHIND_TEXT_FONT` to use another font file. The rules for tails were worked out for the included font.
 
 Apple's Vision framework finds the person in each frame, so how clean the edges look depends on the footage. If it loses
-the person, the tool hides the word behind everything in the foreground instead, and lists those frames for you to look
+the person, the tool hides the text behind everything in the foreground instead, and lists those frames for you to look
 at. If nothing is found at all, it says DO NOT USE AS IS and names the frames. Watch the result before you post it.
 
 ## What was checked
 
-**Tested:** pictures worked out by hand are compared with real output frames, covering layering, placement, length,
-sound, words with tails, naming frames where nobody is found, and refusing bad input. The clips are drawn and the person shapes are made up.
+**Tested:** positions, sizes, times and the fade were worked out by hand and compared with real output frames. That covers
+layering, two lines, the clean exit, length, sound, rotation, letters with tails, naming frames where nobody is found, and
+refusing bad input. The clips are drawn and the person shapes are made up.
 
-**Not covered by these tests:** how well Vision, or the backup, cuts out a real person. The backup on
-rotated clips, and the limit for a half see-through person, were only checked by hand. Flicker and raised hands were not
-checked. There is no Lean proof, because this is mostly picture work.
+**Checked by eye only:** one real clip of one person, with two lines.
 
-    python3 test_behind_text.py      # about a minute; needs ffmpeg with libx264 and libx265
+**Not covered by these tests:** how well Vision, or the backup, cuts out a real person. The backup on rotated clips, and
+the limit for a half see-through person, were only checked by hand. Flicker and raised hands were not checked. There is no
+Lean proof, because this is mostly picture work.
+
+    python3 test_behind_text.py      # about two minutes; needs ffmpeg with libx264 and libx265
 
 ## Licence
 
-The code is MIT. The included font, Inter Tight, is copyright 2022 The Inter Project Authors and keeps its own licence,
-the SIL Open Font License 1.1, in [font/OFL.txt](font/OFL.txt).
+The code is MIT. The included font, Libre Caslon Condensed, is copyright 2023 The Libre Caslon Condensed Project Authors
+and keeps its own licence, the SIL Open Font License 1.1, in [font/OFL.txt](font/OFL.txt).

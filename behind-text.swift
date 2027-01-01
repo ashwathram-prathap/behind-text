@@ -1,6 +1,6 @@
 // Built and run by ./behind-text, the script beside this file.
 //
-// Every frame:  out = front number over ( mask * source + (1 - mask) * (word over source) )
+// While the text is up:  out = front text over ( mask * source + (1 - mask) * (words over source) )
 // The mask is 1 on the person. Blending uses the stored pixel values with no colour conversion.
 import AVFoundation
 import CoreImage
@@ -9,18 +9,22 @@ import Vision
 
 // The safe area, in pixels of a 1080x1920 frame, y measured down from the top. It keeps text clear of the buttons and
 // captions that phone video apps draw over the picture.
-let safeTop: CGFloat = 270, safeBottom: CGFloat = 1260, safeSide: CGFloat = 120
-let wordWidth: CGFloat = 838          // "about 840"; 2 less so edge smoothing stays inside the safe area
-let tuck: CGFloat = 60                // word's bottom edge below the top of the hair
+let safeTop: CGFloat = 270, safeBottom: CGFloat = 1248, safeSide: CGFloat = 65      // Meta's safe area
+let wordWidth: CGFloat = 900
+let tuck: CGFloat = 90                // the last line's bottom edge is this far below the top of the hair
 let frontHeight: CGFloat = 150
-// Limits on size and position.
-let wordMaxHeight: CGFloat = 360      // stops two-letter words filling the frame
-let tuckShare: CGFloat = 0.25         // small words tuck less, so the head does not swallow them
-let tailDepth: CGFloat = 50           // g j p q y reach further below the line than this (at 1000 points): such words do not tuck
+let lineStep: CGFloat = 1.13          // from one line to the next, in capital heights
+let capOne: CGFloat = 270, capTwo: CGFloat = 195      // tallest capitals, for one line and for two
+let secondAfter = 0.25                // the second part follows this long after the first unless --second says when
+// Choices made here, not in the note.
+let tuckShare: CGFloat = 0.45         // small words tuck less, so the head does not swallow them
+let tailDepth: CGFloat = 50           // Q, J and commas reach further below the line than this (at 1000 points): such words do not tuck
 let unsure = 0.15                      // share of half-see-through mask above which a frame counts as failed (a real person: 0.01 to 0.10)
-let minFontSize: CGFloat = 110        // smaller than this is refused as unreadable on a phone
+let minCap: CGFloat = 100             // smaller capitals than this are refused as unreadable on a phone
 let faceGap: CGFloat = 40, minFrontHeight: CGFloat = 90
-let fadeSeconds = 0.2
+let fadeSeconds = 0.3                 // letters fade in from left to right; the text leaves in one frame
+let fadeEdge = 0.35                   // width of the soft edge that sweeps across, as a share of the line
+let speck = 0.01                      // pieces of the mask smaller than this share of it are dirt, not people
 
 struct Problem: Error { let text: String; init(_ t: String) { text = t } }
 nonisolated(unsafe) var tempPath: UnsafeMutablePointer<CChar>?      // removed on failure or Ctrl-C
@@ -34,7 +38,8 @@ func quit(_ error: Error) -> Never {
 // MARK: Arguments
 
 struct Options {
-    var clip = "", word = "", out = ""
+    var clip = "", lines: [String] = [], out = ""
+    var start = 0.0, second: Double?, end: Double?
     var front: String?, wordBottom: CGFloat?, frontTop: CGFloat?
     var testMask: String?, testDump: String?, testFrame = 0
 }
@@ -47,6 +52,10 @@ func parse(_ args: [String]) throws -> Options {
         }
         return v
     }
+    func seconds(_ s: String, _ name: String) throws -> Double {
+        guard let v = Double(s), v >= 0, v.isFinite else { throw Problem("\(name) must be a time in seconds.") }
+        return v
+    }
     while i < args.count {
         let a = args[i]
         if literal || !a.hasPrefix("--") { plain.append(a); i += 1; continue }
@@ -57,6 +66,9 @@ func parse(_ args: [String]) throws -> Options {
         case "--front": o.front = v
         case "--word-bottom": o.wordBottom = try number(v, a)
         case "--front-top": o.frontTop = try number(v, a)
+        case "--start": o.start = try seconds(v, a)
+        case "--second": o.second = try seconds(v, a)
+        case "--end": o.end = try seconds(v, a)
         // For test_behind_text.py: a grey PNG used instead of Vision, and unencoded pixels of one frame.
         case "--test-mask": o.testMask = v
         case "--test-dump": o.testDump = v
@@ -66,20 +78,25 @@ func parse(_ args: [String]) throws -> Options {
         i += 2
     }
     guard plain.count == 3 else {
-        throw Problem("Usage: behind-text CLIP WORD OUT.mp4 [--front NUMBER] [--word-bottom Y] [--front-top Y]")
+        throw Problem("Usage: behind-text CLIP \"FIRST / SECOND\" OUT.mp4 [--start S] [--second S] [--end S] [--front TEXT] [--word-bottom Y] [--front-top Y]")
     }
     o.clip = plain[0]; o.out = plain[2]
-    var w = plain[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    while w.hasSuffix(".") { w.removeLast() }
-    guard !w.isEmpty else { throw Problem("The word is empty.") }
-    guard w.rangeOfCharacter(from: .decimalDigits) == nil else {
+    o.lines = plain[1].split(separator: "/", omittingEmptySubsequences: false).map {
+        var w = $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        while w.hasSuffix(".") { w.removeLast() }
+        return w
+    }
+    guard !o.lines.contains("") else { throw Problem("The word is empty.") }
+    guard o.lines.count <= 2 else { throw Problem("Use at most two lines.") }
+    guard o.lines.allSatisfy({ $0.rangeOfCharacter(from: .decimalDigits) == nil }) else {
         throw Problem("The word has a digit, which the head could hide. Put numbers in front with --front.")
     }
-    o.word = w
     if let f = o.front?.trimmingCharacters(in: .whitespacesAndNewlines) {
-        guard !f.isEmpty else { throw Problem("The front number is empty.") }
+        guard !f.isEmpty else { throw Problem("The front text is empty.") }
+        guard o.lines.count == 1 else { throw Problem("Use two lines behind, or one line and --front, not both.") }
         o.front = f
     }
+    if o.second != nil, o.lines.count == 1, o.front == nil { throw Problem("--second needs a second part.") }
     return o
 }
 
@@ -93,7 +110,7 @@ func outline(_ text: String, _ font: CTFont) throws -> (path: CGPath, box: CGRec
     for run in CTLineGetGlyphRuns(line) as! [CTRun] {
         let used = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] as! CTFont
         guard CTFontCopyPostScriptName(used) as String == name else {
-            throw Problem("Inter Tight Black has no character for part of \"\(text)\".")
+            throw Problem("The font has no character for part of \"\(text)\".")
         }
         let n = CTRunGetGlyphCount(run)
         var glyphs = [CGGlyph](repeating: 0, count: n), points = [CGPoint](repeating: .zero, count: n)
@@ -146,6 +163,26 @@ func grey(_ b: CVPixelBuffer) -> (w: Int, h: Int, px: [UInt8]) {
     return (w, h, px)
 }
 
+/// Clears small loose pieces, such as hairlines on a wall, that would cut slits in the letters. Changes the mask in place.
+func tidy(_ b: CVPixelBuffer) {
+    guard CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_OneComponent8 else { return }
+    CVPixelBufferLockBaseAddress(b, []); defer { CVPixelBufferUnlockBaseAddress(b, []) }
+    let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b), stride = CVPixelBufferGetBytesPerRow(b)
+    let p = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt8.self)
+    var seen = [Bool](repeating: false, count: w * h), pieces: [[Int]] = [], total = 0
+    for y in 0..<h { for x in 0..<w where !seen[y * w + x] && p[y * stride + x] > 0 {
+        var piece = [y * w + x], next = 0; seen[y * w + x] = true
+        while next < piece.count {
+            let q = piece[next], qx = q % w, qy = q / w; next += 1
+            for (nx, ny) in [(qx - 1, qy), (qx + 1, qy), (qx, qy - 1), (qx, qy + 1)] where nx >= 0 && ny >= 0 && nx < w && ny < h {
+                if !seen[ny * w + nx] && p[ny * stride + nx] > 0 { seen[ny * w + nx] = true; piece.append(ny * w + nx) }
+            }
+        }
+        total += piece.count; pieces.append(piece)
+    } }
+    for piece in pieces where Double(piece.count) < speck * Double(total) { for q in piece { p[q / w * stride + q % w] = 0 } }
+}
+
 /// First row (as a share of the height) where the person fills 2% of the columns looked at.
 func headTop(_ m: (w: Int, h: Int, px: [UInt8]), columns: ClosedRange<CGFloat> = 0...1) -> CGFloat? {
     let a = max(0, Int(columns.lowerBound * CGFloat(m.w))), b = min(m.w, Int(columns.upperBound * CGFloat(m.w)))
@@ -167,6 +204,7 @@ func personRequest() -> VNGeneratePersonSegmentationRequest {
 /// The person finder's mask, or nil when it is empty or mostly half see-through (the word would ghost over the head).
 func sure(_ b: CVPixelBuffer?) -> CVPixelBuffer? {
     guard let b else { return nil }
+    tidy(b)
     let m = grey(b)
     guard headTop(m) != nil else { return nil }
     var solid = 0, half = 0
@@ -190,12 +228,12 @@ func spans(_ frames: [Int]) -> String {
 }
 
 /// Looks at 9 frames. Returns the middle head-top and the lowest chin, as shares of the height.
-func findPerson(_ asset: AVAsset, _ duration: Double) async throws -> (head: CGFloat?, chin: CGFloat?) {
+func findPerson(_ asset: AVAsset, _ from: Double, _ to: Double) async throws -> (head: CGFloat?, chin: CGFloat?) {
     let gen = AVAssetImageGenerator(asset: asset)
     gen.appliesPreferredTrackTransform = true
     var heads: [CGFloat] = [], chins: [CGFloat] = []
     for i in 0..<9 {
-        let t = CMTime(seconds: duration * (Double(i) + 0.5) / 9, preferredTimescale: 600)
+        let t = CMTime(seconds: from + (to - from) * (Double(i) + 0.5) / 9, preferredTimescale: 600)
         let image = try await gen.image(at: t).image
         let person = personRequest(), faces = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: image)
@@ -223,7 +261,8 @@ func run() async throws {
     guard let d = (CTFontManagerCreateFontDescriptorsFromURL(URL(fileURLWithPath: fontPath) as CFURL) as? [CTFontDescriptor])?.first else {
         throw Problem("Cannot load the font at \"\(fontPath)\".")
     }
-    let font = CTFontCreateWithFontDescriptor(d, 1000, nil)
+    let bold = CTFontDescriptorCreateCopyWithAttributes(d, [kCTFontVariationAttribute: [0x77676874: 700]] as CFDictionary)      // 'wght'
+    let font = CTFontCreateWithFontDescriptor(bold, 1000, nil)
 
     // The clip.
     let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -255,6 +294,13 @@ func run() async throws {
     let size = transform.a.rounded() == 0 ? CGSize(width: stored.height, height: stored.width) : stored
     let sx = size.width / 1080, sy = size.height / 1920
 
+    // When it is up, in seconds from the first frame.
+    let length = range.duration.seconds, up = o.start, two = o.lines.count == 2 || o.front != nil
+    let second = two ? o.second ?? up + secondAfter : up, down = o.end ?? length
+    guard up <= second else { throw Problem("--second must not be before --start.") }
+    guard second + fadeSeconds < down else { throw Problem("The text would leave before it has faded in. Move --end later.") }
+    guard down <= length + 0.05 else { throw Problem("--end is after the clip ends (\(String(format: "%.2f", length)) s).") }
+
     // Where the text goes, in 1080x1920 units.
     var testMask: CIImage?, head: CGFloat?, chin: CGFloat?
     if let path = o.testMask {
@@ -262,49 +308,60 @@ func run() async throws {
         var b: CVPixelBuffer?
         CVPixelBufferCreate(nil, Int(m.extent.width), Int(m.extent.height), kCVPixelFormatType_OneComponent8, nil, &b)
         CIContext(options: [.workingColorSpace: NSNull()]).render(m, to: b!, bounds: m.extent, colorSpace: nil)
-        testMask = m; head = headTop(grey(b!))
+        tidy(b!)
+        testMask = CIImage(cvPixelBuffer: b!, options: [.colorSpace: NSNull()]); head = headTop(grey(b!))
     } else {
-        (head, chin) = try await findPerson(asset, range.duration.seconds)
+        (head, chin) = try await findPerson(asset, range.start.seconds + up, range.start.seconds + down)
         guard head != nil else { throw Problem("No person found in this clip.") }
     }
     func scaled(_ r: CGRect) -> CGRect { CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy) }
     func place(_ r: CGRect) -> String { "x \(Int(r.minX.rounded()))-\(Int(r.maxX.rounded())), y \(Int(r.minY.rounded()))-\(Int(r.maxY.rounded()))" }
 
-    let word = try outline(o.word, font)
-    // k is 1080x1920 units per font unit. sx/sy keeps letters in proportion on frames that are not 9:16.
-    let ratio = word.box.height / word.box.width * sx / sy      // height over width, in those units
-    // A hidden tail changes the word ("joy" reads as "jov"), so words with tails stop at the top of the hair.
-    let deep = word.box.minY < -tailDepth ? 0 : tuck
-    var room = wordMaxHeight
-    if let b = o.wordBottom { room = min(room, b - safeTop) }
+    // The lines, each centred on 0, in font units. y is up, and the first line's baseline is highest.
+    let cap = try outline("H", font).box.height
+    var words: [(path: CGPath, box: CGRect, at: CGRect)] = []
+    for (i, text) in o.lines.enumerated() {
+        let t = try outline(text, font)
+        words.append((t.path, t.box, CGRect(x: -t.box.width / 2, y: t.box.minY - CGFloat(i) * lineStep * cap, width: t.box.width, height: t.box.height)))
+    }
+    let block = words.reduce(CGRect.null) { $0.union($1.at) }, last = words.last!
+    // k is 1080x1920 units per font unit, upwards. sx/sy keeps letters in proportion on frames that are not 9:16.
+    let wide = sy / sx
+    // A hidden tail changes the word, so a last line with tails stops at the top of the hair.
+    let tucks = last.box.minY >= -tailDepth
+    var k = min(wordWidth / (block.width * wide), (words.count == 1 ? capOne : capTwo) / cap)
+    if let b = o.wordBottom { k = min(k, (b - safeTop) / block.height) }
     else if let head {
         let wall = head * 1920 - safeTop
         guard wall > 0 else { throw Problem("No wall above the head inside the safe area. Film with more space above, or set --word-bottom.") }
-        room = min(room, deep == 0 ? wall : wall < tuck * (1 / tuckShare - 1) ? wall / (1 - tuckShare) : wall + tuck, safeBottom - safeTop)
+        // bottom = hair + min(tuck, tuckShare * last line), so the block fits when either of these allows it.
+        k = min(k, !tucks ? wall / block.height : min((wall + tuck) / block.height, wall / (block.height - tuckShare * last.box.height)))
     } else { throw Problem("The mask is empty. Set --word-bottom.") }
-    let w = min(wordWidth, room / ratio), h = w * ratio
-    guard w / word.box.width * 1000 * sx / min(sx, sy) >= minFontSize else {
-        throw Problem(w < wordWidth ? "Not enough wall above the head for \"\(o.word)\" to be readable. Film with more space above, or set --word-bottom."
-                                    : "\"\(o.word)\" is too long to be readable on a phone. Use a shorter word.")
+    let said = o.lines.joined(separator: " / "), widest = k * block.width * wide >= wordWidth - 0.5
+    guard k * cap >= minCap else {
+        throw Problem(widest ? "\"\(said)\" is too long to be readable on a phone. Use fewer or shorter words."
+                             : "Not enough wall above the head for \"\(said)\" to be readable. Film with more space above, use one line, or set --word-bottom.")
     }
-    let bottom = min(safeBottom, o.wordBottom ?? head! * 1920 + min(deep, h * tuckShare))
-    let wordInk = CGRect(x: 540 - w / 2, y: bottom - h, width: w, height: h)
-    let wordLayer = try layer(word.path, word.box, ink: scaled(wordInk), size: size, rgb: [0xf6, 0xf3, 0xee], shadow: 0)
+    let bottom = min(safeBottom, o.wordBottom ?? head! * 1920 + (tucks ? min(tuck, k * last.box.height * tuckShare) : 0))
+    let inks = words.map { CGRect(x: 540 + $0.at.minX * k * wide, y: bottom - ($0.at.maxY - block.minY) * k, width: $0.at.width * k * wide, height: $0.at.height * k) }
+    let wordInk = inks.reduce(CGRect.null) { $0.union($1) }
+    let white: [CGFloat] = [255, 255, 255], shade = 44 * min(sx, sy)
+    let wordLayers = try zip(words, inks).map { try layer($0.path, $0.box, ink: scaled($1), size: size, rgb: white, shadow: shade) }
 
     var frontLayer: CIImage?, frontInk: CGRect?
     if let f = o.front {
         let t = try outline(f, font), r = t.box.height / t.box.width * sx / sy
         guard let top = o.frontTop ?? chin.map({ max(safeTop, $0 * 1920 + faceGap) }) else {
-            throw Problem("No face found, so there is no place to put the number. Set --front-top.")
+            throw Problem("No face found, so there is no place to put the front text. Set --front-top.")
         }
         let fw = min(wordWidth, min(frontHeight, safeBottom - top - 1) / r), fh = fw * r
         guard fh >= minFrontHeight else {
-            throw Problem(fw < wordWidth ? "Not enough space below the face for the number inside the safe area. Set --front-top." : "\"\(f)\" is too long to be readable. Shorten it.")
+            throw Problem(fw < wordWidth ? "Not enough space below the face for the front text inside the safe area. Set --front-top." : "\"\(f)\" is too long to be readable. Shorten it.")
         }
         let ink = CGRect(x: 540 - fw / 2, y: top, width: fw, height: fh)
-        guard ink.minY >= wordInk.maxY || wordInk.minY >= ink.maxY else { throw Problem("The number would sit on top of the word. Change --front-top or --word-bottom.") }
+        guard ink.minY >= wordInk.maxY || wordInk.minY >= ink.maxY else { throw Problem("The front text would sit on top of the word. Change --front-top or --word-bottom.") }
         frontInk = ink
-        frontLayer = try layer(t.path, t.box, ink: scaled(ink), size: size, rgb: [255, 255, 255], shadow: 24 * min(sx, sy))
+        frontLayer = try layer(t.path, t.box, ink: scaled(ink), size: size, rgb: white, shadow: shade)
     }
 
     // Reader and writer. The file appears under its final name only when it is complete.
@@ -373,27 +430,40 @@ func run() async throws {
         if start == nil { start = time }
         let picture = CIImage(cvPixelBuffer: input, options: [.colorSpace: NSNull()]).oriented(upright)
         var mask = testMask
-        if mask == nil {
+        let now = time - start!, near = now >= up - 0.5 && now <= down + 0.5      // a little early, so the finder settles
+        if mask == nil && near {
             try sequence.perform([request], on: input, orientation: upright)
             if let b = sure(request.results?.first?.pixelBuffer) {
                 mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()])
             } else {
                 if let b = try foreground(VNImageRequestHandler(cvPixelBuffer: input, orientation: upright)) {
-                    mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()]); backup.append(count)
-                } else { missed.append(count) }
+                    mask = CIImage(cvPixelBuffer: b, options: [.colorSpace: NSNull()]); if now >= up && now < down { backup.append(count) }
+                } else if now >= up && now < down { missed.append(count) }
             }
         }
-        let fade = CGFloat(min(1, (time - start!) / fadeSeconds))
-        func faded(_ i: CIImage) -> CIImage {
-            fade >= 1 ? i : i.applyingFilter("CIColorMatrix", parameters: [      // layers are premultiplied; this scales opacity
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: fade)])
+        let t = time - start!
+        // Opacity at a share s of the line's width, a share u of the way through the fade: (u (1 + edge) - s) / edge, from 0 to 1.
+        func wiped(_ i: CIImage, _ ink: CGRect, _ from: Double) -> CIImage {
+            let u = (t - from) / fadeSeconds
+            if u >= 1 { return i }
+            let r = scaled(ink), sweep = CGFloat(max(0, u) * (1 + fadeEdge))
+            let solid = r.minX + r.width * (sweep - CGFloat(fadeEdge)), clear = r.minX + r.width * sweep
+            let ramp = CIFilter(name: "CILinearGradient", parameters: [
+                "inputPoint0": CIVector(x: solid, y: 0), "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
+                "inputPoint1": CIVector(x: clear, y: 0), "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)])!.outputImage!.cropped(to: frame)
+            return i.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: ramp])
         }
-        var result = faded(wordLayer).composited(over: picture)
-        if let m = mask {
-            let fit = m.samplingLinear().clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / m.extent.width, y: size.height / m.extent.height)).cropped(to: frame)
-            result = picture.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: fit])
+        let half = 0.5 / Double(max(fps, 1))      // the cut lands on the frame nearest --end
+        let shown = t >= up - 1e-6 && t < down - half || t >= up - 1e-6 && o.end == nil
+        var result = picture
+        if shown {
+            for (i, l) in wordLayers.enumerated() { result = wiped(l, inks[i], i == 0 ? up : second).composited(over: result) }
+            if let m = mask {
+                let fit = m.samplingLinear().clampedToExtent().transformed(by: CGAffineTransform(scaleX: size.width / m.extent.width, y: size.height / m.extent.height)).cropped(to: frame)
+                result = picture.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: fit])
+            }
+            if let f = frontLayer { result = wiped(f, frontInk!, second).composited(over: result) }
         }
-        if let f = frontLayer { result = faded(f).composited(over: result) }
         if let prefix = o.testDump, count == o.testFrame {
             for (name, image) in [("source", picture), ("out", result)] {
                 var data = Data(count: Int(size.width * size.height) * 4)
@@ -451,7 +521,9 @@ func run() async throws {
     guard renamex_np(temp.path, out.path, UInt32(RENAME_EXCL)) == 0 else { throw Problem("Could not save \(o.out): \(String(cString: strerror(errno))).") }
 
     print("Saved \(out.path)")
-    print("\(count) frames. Word \"\(o.word)\" at \(place(wordInk))" + (frontInk.map { ". Number at \(place($0))" } ?? "") + " (1080x1920 units).")
+    print("\(count) frames. \"\(said)\" at \(place(wordInk))" + (frontInk.map { ". Front text at \(place($0))" } ?? "") + " (1080x1920 units).")
+    print(String(format: "Up from %.2f to %.2f s. Hide the small captions for that time.", up, down))
+    if down - up < 1 || down - up > 2 { print("Note: it is up for \(String(format: "%.1f", down - up)) s. The style is 1 to 2 s, leaving on a cut in the pause after the line.") }
     if !backup.isEmpty { print("LOOK AT THESE FRAMES: the person finder failed in \(backup.count) of \(count), so everything in the foreground hides the word there: \(spans(backup)).") }
     if !missed.isEmpty { print("DO NOT USE AS IS: nobody found in \(missed.count) of \(count) frames, so the word sits in front there: \(spans(missed)). Put the word on a plain part of the clip, or use a normal caption.") }
 }

@@ -1,8 +1,12 @@
 #!/bin/zsh
-# Put one large word behind the person in a video, and optionally a number in front. Makes a new file.
+# Put a big word or a short two-line phrase behind the person in a video. Makes a new file.
 #
-#   ./behind-text CLIP WORD OUT.mp4 [--front NUMBER] [--word-bottom Y] [--front-top Y]
+#   ./behind-text CLIP "FIRST / SECOND" OUT.mp4 [--start S] [--second S] [--end S]     two lines behind (the usual)
+#   ./behind-text CLIP WORD OUT.mp4                                                    one word behind
+#   ./behind-text CLIP FIRST OUT.mp4 --front SECOND                                    second part, or a number, in front
+#   also: [--word-bottom Y] [--front-top Y]
 #
+# Times are seconds from the start of CLIP: when each part is said, and the cut in the pause after the line.
 # Y values are pixels from the top of a 1080x1920 frame, for when the automatic position is wrong.
 # Runs on this Mac; nothing is uploaded. BEHIND_TEXT_FONT can name another font file.
 set -eu
@@ -15,5 +19,5 @@ if [[ ! -x $bin ]]; then
   /usr/bin/swiftc -O -swift-version 5 -suppress-warnings -o "$bin.$$" "$src"
   mv -f "$bin.$$" "$bin"
 fi
-export BEHIND_TEXT_FONT="${BEHIND_TEXT_FONT:-$here/font/InterTight-Black.ttf}"
+export BEHIND_TEXT_FONT="${BEHIND_TEXT_FONT:-$here/font/LibreCaslonCondensed.ttf}"
 exec "$bin" "$@"

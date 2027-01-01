@@ -8,12 +8,12 @@ from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "behind-text"
 W, H = 1080, 1920
-LEFT, RIGHT, TOP, BOTTOM = 120, 960, 270, 1260      # the safe area, on a 1080x1920 frame
-TEXT = (0xF6, 0xF3, 0xEE)                           # off-white
+LEFT, RIGHT, TOP, BOTTOM = 65, 1015, 270, 1248       # the safe area, on a 1080x1920 frame
+TEXT = (255, 255, 255)                               # white
 BLOCKS = [(200, 40, 40), (40, 160, 60), (50, 70, 200), (20, 20, 20), (120, 120, 120), (190, 170, 60)]
 WORDS = """faster ai go i o ll www mmm jpg gyp quay fjord typography bigger smaller lookup proof wrong free
 why stop ship built code money time zero twice café naïve über don't re-do wait? no! a&b jjj fff
-engineering jumping transformation half it's""".split()
+engineering jumping half it's""".split()
 FRONTS = "3.1x 1 7 0.5 100% $4,000 1,000,000 -12 2x ½".split()
 
 
@@ -60,8 +60,8 @@ class BehindText(unittest.TestCase):
         to709 = "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709"
         ff("-loop", 1, "-framerate", 30, "-i", d / "blocks.png", "-f", "lavfi", "-i", "sine=440:sample_rate=44100", "-t", 0.5,
            "-vf", to709, *x264, *sd, "-c:a", "aac", d / "blocks.mp4")
-        for name, size in ("black", "1080x1920"), ("wide", "1920x1080"), ("small", "720x1280"):
-            ff("-f", "lavfi", "-i", f"color=black:s={size}:r=30", "-t", 0.4, *x264, *sd, d / f"{name}.mp4")
+        for name, size in ("black", "1080x1920"), ("wide", "1920x1080"), ("small", "720x1280"), ("long", "1080x1920"):
+            ff("-f", "lavfi", "-i", f"color=black:s={size}:r=30", "-t", 1.2 if name == "long" else 0.4, *x264, *sd, d / f"{name}.mp4")
         # Phone style: stored sideways or upside down, with a rotation tag. ffmpeg's transpose is the independent turn.
         for turn, vf in (90, "transpose=2"), (270, "transpose=1"), (180, "hflip,vflip"):
             ff("-loop", 1, "-framerate", 30, "-i", d / "blocks.png", "-t", 0.4, "-vf", f"{vf},{to709}", *x264, *sd, d / "t.mp4")
@@ -72,13 +72,13 @@ class BehindText(unittest.TestCase):
         cls.run_tool("black.mp4", "warm", mask="m0.png", bottom=700)     # compile once, before parallel runs
 
     @classmethod
-    def run_tool(cls, clip, word, *extra, mask=None, bottom=None, ok=True, dump=False):
+    def run_tool(cls, clip, word, *extra, mask=None, bottom=None, ok=True, dump=False, frame=10):
         cls.n += 1
         out = cls.d / f"out{cls.n}-{os.urandom(3).hex()}.mp4"
         args = [str(TOOL), str(cls.d / clip), word, str(out), *extra]
         if mask: args += ["--test-mask", str(cls.d / mask)]
         if bottom: args += ["--word-bottom", str(bottom)]
-        if dump: args += ["--test-dump", str(out), "--test-frame", "10"]      # 10/30 s, after the 0.2 s fade
+        if dump: args += ["--test-dump", str(out), "--test-frame", str(frame)]      # 10/30 s is after the 0.3 s fade
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
         if ok and r.returncode: raise AssertionError(r.stderr)
         if not ok:
@@ -113,14 +113,13 @@ class BehindText(unittest.TestCase):
             s, n, h = src[p:p + 4], none[1][p:p + 4], half[1][p:p + 4]
             if n == s:
                 self.assertEqual(h, s); outside += 1
-            elif n == text:
-                inside += 1
-                for a, b, got in zip(s, TEXT, h):            # 128/255 of the source, 127/255 of the text
+            else:
+                inside += n == text
+                for a, b, got in zip(s, n, h):               # 128/255 of the source, 127/255 of the text or its shadow
                     self.assertAlmostEqual(got, (128 * a + 127 * b) / 255, delta=1)
-            else:                                            # letter edge: between the two
-                for a, b, got in zip(s, TEXT, n): self.assertTrue(min(a, b) - 1 <= got <= max(a, b) + 1)
+                if max(n[i] - s[i] for i in range(3)) <= 0:  # the shadow darkens by half at most
+                    for a, b in zip(s, n): self.assertGreaterEqual(b, a * 0.5 - 1)
         self.assertGreater(inside, 5000); self.assertGreater(outside, 200000)
-        self.assertGreater(inside + outside, 0.98 * len(src) / 28)
 
     def test_mask_position_front_and_fade(self):
         # Person only in the upper left: x < 540 and y < 800. The word is hidden there and nowhere else.
@@ -134,24 +133,82 @@ class BehindText(unittest.TestCase):
         self.assertGreater(ink(open_, W, 800)[2], 541)
         self.assertLess(ink(open_, W, 800)[0], 539)
         # The number stays in front even where the mask is 1 everywhere, in pure white.
-        front = self.run_tool("black.mp4", "word", "--front", "3.1x", "--front-top", "1000", mask="m255.png", bottom=700, dump=True)[1]
+        front = self.run_tool("black.mp4", "word", "--front", "3.1x", "--second", "0", "--front-top", "1000", mask="m255.png", bottom=700, dump=True)[1]
         box = ink(front[0::4], W, H)
         self.assertEqual(box[1], 1000); self.assertAlmostEqual(box[3] - box[1], 150, delta=1)
         self.assertEqual(max(front[1::4]), 255)
-        # Fade: opacity is time / 0.2 s, so frame 3 of a 30 fps clip shows half of the text colour.
-        out = self.run_tool("black.mp4", "faster", mask="m0.png", bottom=900)
-        self.assertLess(max(self.pixels(out, at=0)), 10)
-        self.assertAlmostEqual(sorted(self.pixels(out, at=3)[0::3])[-20000], TEXT[0] / 2, delta=5)
-        self.assertAlmostEqual(sorted(self.pixels(out, at=10)[0::3])[-20000], TEXT[0], delta=5)
+
+    def test_fade_sweeps_from_left_to_right(self):
+        # 0.3 s for the whole line, with a soft edge 0.35 of the line wide. A third of the way in (frame 3 of 30 fps) the
+        # edge has reached 1.35 / 3 = 0.45 of the line: letters are solid up to 0.10, half there at 0.275, absent after 0.45.
+        shots = {f: self.run_tool("black.mp4", "hhhh", mask="m0.png", bottom=900, dump=True, frame=f)[1][0::4] for f in (0, 3, 6, 9)}
+        l, t, r, b = ink(shots[9], W, H)
+        self.assertEqual(max(shots[0]), 0)
+        seen = 0
+        for f in 3, 6, 9:
+            for y in range(t + 5, b - 5, 20):
+                for x in range(l + 2, r - 2):
+                    if shots[9][y * W + x] == 255:
+                        share = (x + 0.5 - l) / (r - l)
+                        want = max(0, min(1, (f / 9 * 1.35 - share) / 0.35))
+                        self.assertAlmostEqual(shots[f][y * W + x], 255 * want, delta=3); seen += 1
+        self.assertGreater(seen, 3000)
+        # The same in the saved video, where the encoder adds a little error.
+        px = self.pixels(self.run_tool("black.mp4", "hhhh", mask="m0.png", bottom=900), at=3)[0::3]
+        # Only pixels 6 or more inside a letter in every direction: the encoder blurs the edges.
+        deep = 0
+        for y in range(t + 7, b - 7, 20):
+            for x in range(l + 8, r - 8):
+                if all(shots[9][(y + k) * W + x - 6:(y + k) * W + x + 7] == b"\xff" * 13 for k in range(-6, 7)):
+                    deep += 1
+                    self.assertAlmostEqual(px[y * W + x], 255 * max(0, min(1, (0.45 - (x + 0.5 - l) / (r - l)) / 0.35)), delta=12)
+        self.assertGreater(deep, 1000)
+
+    def test_two_lines_and_their_times(self):
+        # H is flat at both ends. Capitals are 195 tall for two lines and the lines are 1.13 x 195 = 220.35 apart, so
+        # with the bottom at 900 the second line covers 705 to 900 and the first 484.65 to 679.65.
+        args = ("--start", "0.2", "--second", "0.5", "--end", "1")
+        at = lambda f: self.run_tool("long.mp4", "hh / hh", *args, mask="m0.png", bottom=900, dump=True, frame=f)[1][0::4]
+        box = lambda plane, y0, y1: ink(plane[y0 * W:y1 * W], W, y1 - y0)
+        for f, first, second in (5, 0, 0), (6, 0, 0), (15, 1, 0), (24, 1, 1), (29, 1, 1), (30, 0, 0), (33, 0, 0):   # 30 fps: in at 6 and 15, a clean cut at 30
+            with self.subTest(frame=f):
+                plane = at(f)
+                for shown, y0, y1, top, bottom in (first, 0, 690, 484.65, 679.65), (second, 690, H, 705, 900):
+                    got = box(plane, y0, y1)
+                    self.assertEqual(got is not None, bool(shown))
+                    if got:
+                        self.assertAlmostEqual(got[1] + y0, top, delta=1); self.assertAlmostEqual(got[3] + y0, bottom, delta=1)
+                        self.assertAlmostEqual((got[0] + got[2]) / 2, 540, delta=1)
+        # One line: capitals 270 tall.
+        l, t, r, b = ink(self.run_tool("black.mp4", "hh", mask="m0.png", bottom=900, dump=True)[1][0::4], W, H)
+        self.assertAlmostEqual(t, 630, delta=1); self.assertAlmostEqual(b, 900, delta=1)
+        # A front part waits for --second too, and the frame is untouched while nothing is up.
+        for f, front in (14, 0), (24, 1), (30, 0):
+            plane = self.run_tool("long.mp4", "hh", *args, "--front", "hh", "--front-top", "1000", mask="m0.png", bottom=700, dump=True, frame=f)[1][0::4]
+            self.assertEqual(box(plane, 950, H) is not None, bool(front))
+        src, out = self.run_tool("blocks.mp4", "hh", "--end", "0.4", mask="m128.png", bottom=900, dump=True, frame=12)
+        self.assertEqual(src, out)
+
+    def test_specks_in_the_mask_do_not_cut_the_letters(self):
+        # A person 300 wide from y = 900 down (306,000 pixels), and a hairline on the wall 2 wide and 600 tall (1,200, under 1%).
+        def rows(line):
+            wall = bytearray(W); person = b"\0" * 390 + b"\xff" * 300 + b"\0" * 390
+            if line: wall[300:302] = b"\xff\xff"
+            return lambda y: person if y >= 900 else bytes(wall) if 250 <= y < 850 else b"\0" * W
+        png(self.d / "clean.png", W, H, rows(False)); png(self.d / "hairline.png", W, H, rows(True))
+        a, b = (self.run_tool("black.mp4", "hhhh", mask=m, dump=True)[1] for m in ("clean.png", "hairline.png"))
+        self.assertIsNotNone(ink(a[0::4], W, H)); self.assertEqual(a, b)
 
     def test_bounds(self):
-        # Head top at y = 700: the bottom edge belongs at 760, or a quarter of the word's height for small words.
+        # Head top at y = 700: the bottom edge belongs at 790, or 0.45 of the word's height lower for small words.
         png(self.d / "head.png", W, H, lambda y: (b"\0" * 400 + b"\xff" * 280 + b"\0" * 400) if y >= 700 else b"\0" * W)
         def one(job):
             clip, word, extra, bottom, mask = job
             return ink(self.run_tool(clip, word, *extra, mask=mask, bottom=bottom, dump=True)[1][0::4], W, H)
-        jobs = [("black.mp4", w, (), b, "m0.png") for w in WORDS for b in (700, 1260)]
-        fronts = [("black.mp4", "word", ("--front", f, "--front-top", t), 700, "m255.png") for f in FRONTS for t in ("800", "1150")]
+        jobs = [("black.mp4", w, (), b, "m0.png") for w in WORDS for b in (700, 1248)]
+        pairs = [("black.mp4", f"{a} / {b}", ("--second", "0"), 1000, "m0.png") for a, b in zip(WORDS, WORDS[7:] + WORDS[:7])]
+        jobs += pairs
+        fronts = [("black.mp4", "word", ("--front", f, "--second", "0", "--front-top", t), 700, "m255.png") for f in FRONTS for t in ("800", "1150")]
         with ThreadPoolExecutor(4) as pool:
             boxes, fboxes = list(pool.map(one, jobs)), list(pool.map(one, fronts))
         for job, box in zip(jobs + fronts, boxes + fboxes):
@@ -163,19 +220,19 @@ class BehindText(unittest.TestCase):
         for job, (l, t, r, b) in zip(jobs, boxes):
             with self.subTest(job=job):
                 self.assertAlmostEqual(b, job[3], delta=1)
-                self.assertTrue(r - l >= 836 or b - t >= 358, "either about 840 wide or at the height limit")
+                self.assertTrue(r - l >= 897 or b - t >= (413 if job in pairs else 267), "900 wide, or 270 tall (two lines: 195 + 220.35)")
         # Whole word uncovered (black source), so the bottom edge is measurable beside the head.
         got = self.run_tool("black.mp4", "hhhh", mask="head.png", dump=True)[1][0::4]
         l, t, r, b = ink(got, W, H)
-        self.assertAlmostEqual(b, 700 + min(60, (b - t) / 4), delta=1)
+        self.assertAlmostEqual(b, 700 + min(90, (b - t) * 0.45), delta=1)
         self.assertEqual(ink(b"".join(got[y * W + 405:y * W + 675] for y in range(702, H)), 270, H - 702), None)
 
     def test_tails(self):
         # Head top at y = 700, across the whole width, so anything tucked is hidden. Words with tails must stay whole
-        # and end at the hair; the rest still tuck. Which letters have tails is known from the alphabet.
+        # and end at the hair; the rest still tuck. In this font's capitals, Q and J reach below the line, and so do commas.
         png(self.d / "wide-head.png", W, H, lambda y: b"\xff" * W if y >= 700 else b"\0" * W)
-        for w in "joy", "quay", "gyp", "typography", "pj", "faster", "hhhh", "ship", "or":
-            tail = bool(set(w) & set("gjpqy"))
+        for w in "joy", "quay", "jpg", "yes, no", "gyp", "typography", "faster", "hhhh", "ship", "or":
+            tail = bool(set(w) & set("jq,"))
             with self.subTest(word=w):
                 got = self.run_tool("black.mp4", w, mask="wide-head.png", dump=True)[1][0::4]
                 l, t, r, b = ink(got, W, H)
@@ -206,7 +263,7 @@ class BehindText(unittest.TestCase):
         shape = (ref[2] - ref[0]) / (ref[3] - ref[1])
         for clip, w, h in ("small.mp4", 720, 1280), ("wide.mp4", 1920, 1080):
             l, t, r, b = ink(self.run_tool(clip, "ship", mask="m0.png", bottom=900, dump=True)[1][0::4], w, h)
-            self.assertTrue(w / 9 <= l and r <= w * 8 / 9 and h * 270 / 1920 <= t and b <= h * 1260 / 1920)
+            self.assertTrue(w * LEFT / W <= l and r <= w * RIGHT / W and h * 270 / 1920 <= t and b <= h * 1248 / 1920)
             self.assertAlmostEqual((r - l) / (b - t), shape, delta=0.05)
 
     def test_same_video_and_sound(self):
@@ -273,6 +330,9 @@ class BehindText(unittest.TestCase):
                f"log-level=none:colorprim=bt2020:transfer={trc}:colormatrix=bt2020nc", "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc", self.d / f"{trc}.mov")
             self.assertIn("HDR", self.run_tool(f"{trc}.mov", "word", mask="m0.png", bottom=700, ok=False))
         self.assertIn("too long", self.run_tool("black.mp4", "internationalization", mask="m0.png", bottom=700, ok=False))
+        for bad, extra, why in ("a / b / c", (), "two lines"), ("a /", (), "empty"), ("a / b", ("--front", "c"), "not both"), ("a", ("--second", "0.1"), "second part"), \
+                ("a", ("--start", "0.2"), "faded in"), ("a", ("--end", "9"), "after the clip ends"), ("a / b", ("--start", "0.2", "--second", "0.1"), "before --start"), ("a", ("--start", "-1"), "time"):
+            self.assertIn(why, self.run_tool("black.mp4", bad, *extra, mask="m0.png", bottom=700, ok=False))
         self.assertIn("digit", self.run_tool("black.mp4", "3x", mask="m0.png", bottom=700, ok=False))
         self.assertIn("no character", self.run_tool("black.mp4", "字", mask="m0.png", bottom=700, ok=False))
         self.assertIn("wall", self.run_tool("black.mp4", "word", mask="m255.png", ok=False))
